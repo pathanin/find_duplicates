@@ -5,17 +5,19 @@ On a 100 MP photo, memory -- not cores -- decides how many analyses run at
 once: duplicates_core admits them against a byte budget priced per pixel.
 analyze() used to peak at ~21 B/px. cv2.imread allocates its result twice
 over, the color image lived to the end for an optional metric that is almost
-never installed, and both blockiness diffs were held together. Now one
-float32 gray and one float32 scratch are all that scale with the image
-(~9 B/px), so twice as many 100 MP files analyze at once.
+never installed, and both blockiness diffs were held together. Now the
+float32 gray and the 8-bit image it is converted from are all that scale
+with the image (~6 B/px): the noise and blockiness metrics work a tile of
+rows at a time instead of filling a second full-size array.
 
 What gets it there is cv2.imread's dst overload, which decodes in place but
 says nothing on failure: a missing, corrupt or unsupported file hands back
 the untouched buffer, and scoring that would rank photos on garbage.
 _imread_into presets a marker in the last row to tell. And the scoring trap
 in CLAUDE.md applies in full -- a metric that drifts at all can flip a
-suggested pick -- so these tests compare against the plain decode bit for
-bit rather than within a tolerance.
+suggested pick -- so the decode is compared against the plain one bit for
+bit rather than within a tolerance, and the tiled metrics against the
+full-array arithmetic they replaced.
 
 Run: python3 tests/test_analyze_in_place.py
 """
@@ -127,27 +129,41 @@ def test_a_silent_decode_failure_falls_back(tmp: Path) -> None:
     print("  ok  an untouched or half-written buffer falls back; bad files and shapes return None")
 
 
-def test_shared_scratch_matches_fresh_arrays() -> None:
-    """noise_estimate and blockiness_score now write into one scratch array
-    in turn. Reference values here come from the formulation they replaced:
-    a fresh contiguous array per step. A stale scratch (NaN-filled, as the
-    noise filter leaves it for blockiness) must not leak into either."""
-    gray = cv2.cvtColor(textured(203, 157, seed=5), cv2.COLOR_BGR2GRAY).astype(np.float32)
-    h, w = gray.shape
+def test_tiled_metrics_match_full_array_formulation() -> None:
+    """noise_estimate and blockiness_score walk the image a tile of rows at a
+    time and never build a full-size array. Reference values come from the
+    formulation they replaced: one filter or difference over the whole image.
 
+    Noise must match to the last few bits (the filtered pixels are the same;
+    only the order their sum is taken in differs). Blockiness is checked
+    against float64 arithmetic, which the tiled sums reproduce and the old
+    float32 means only approximated. Sizes straddle the tile and block
+    boundaries: a tile seam that dropped or doubled a row shows up here."""
     kernel = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], dtype=np.float32)
-    l1 = cv2.norm(cv2.filter2D(gray, -1, kernel), cv2.NORM_L1)
-    want_noise = l1 * np.sqrt(0.5 * np.pi) / (6 * (w - 2) * (h - 2))
-    dh = cv2.absdiff(gray[:, 1:], gray[:, :-1])
-    dv = cv2.absdiff(gray[1:, :], gray[:-1, :])
-    cols, rows = np.arange(7, w - 1, 8), np.arange(7, h - 1, 8)
-    want_block = float(max(((dh[:, cols].mean() - dh.mean()) + (dv[rows, :].mean() - dv.mean())) / 2, 0))
+    real_tile_rows = ciq._tile_rows
+    shapes = [(203, 157), (64, 96), (8, 8), (9, 17), (16, 8), (17, 3), (3, 3), (41, 240)]
+    try:
+        for tile_rows in (None, 8, 16):  # None: the real size, one tile at these shapes
+            if tile_rows is not None:
+                ciq._tile_rows = lambda w, n=tile_rows: n
+            for h, w in shapes:
+                gray = cv2.cvtColor(textured(h, w, seed=h * w), cv2.COLOR_BGR2GRAY).astype(np.float32)
+                l1 = cv2.norm(cv2.filter2D(gray, -1, kernel), cv2.NORM_L1)
+                want_noise = l1 * np.sqrt(0.5 * np.pi) / (6 * (w - 2) * (h - 2))
+                g64 = gray.astype(np.float64)
+                dh, dv = np.abs(np.diff(g64, axis=1)), np.abs(np.diff(g64, axis=0))
+                cols, rows = np.arange(7, w - 1, 8), np.arange(7, h - 1, 8)
+                edge_h = dh[:, cols].mean() if len(cols) else 0
+                edge_v = dv[rows, :].mean() if len(rows) else 0
+                want_block = float(max(((edge_h - dh.mean()) + (edge_v - dv.mean())) / 2, 0))
 
-    scratch = np.full_like(gray, np.nan)
-    assert ciq.noise_estimate(gray, out=scratch) == want_noise
-    assert ciq.blockiness_score(gray, out=scratch) == want_block
-    assert ciq.noise_estimate(gray) == want_noise and ciq.blockiness_score(gray) == want_block
-    print("  ok  noise and blockiness through a shared, stale scratch equal fresh-array values exactly")
+                got_noise, got_block = ciq.noise_estimate(gray), ciq.blockiness_score(gray)
+                assert abs(got_noise - want_noise) <= 1e-12 * want_noise, (h, w, tile_rows, got_noise, want_noise)
+                assert abs(got_block - want_block) <= 1e-9 * max(want_block, 1e-6), (h, w, tile_rows, got_block, want_block)
+                assert type(got_block) is float
+    finally:
+        ciq._tile_rows = real_tile_rows
+    print("  ok  tiled noise and blockiness equal the full-array formulation, across tile seams")
 
 
 _MEASURE = textwrap.dedent("""
@@ -192,7 +208,7 @@ def main() -> None:
     tests = [
         test_every_orientation_decodes_like_the_plain_call,
         test_a_silent_decode_failure_falls_back,
-        test_shared_scratch_matches_fresh_arrays,
+        test_tiled_metrics_match_full_array_formulation,
         test_peak_memory_fits_its_price,
     ]
     for test in tests:

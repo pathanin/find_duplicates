@@ -185,6 +185,32 @@ def test_short_side_of_exactly_three_still_measures() -> None:
     print("  ok  a post-resize short side of 3 still yields a measured cutoff")
 
 
+def test_half_spectrum_sums_like_the_full_one() -> None:
+    """effective_resolution() takes its radial power sums from rfft2's half
+    spectrum, with the mirrored columns counted twice. Every ring must come
+    out as the full fft2 spectrum's would -- at odd and even sizes, since the
+    Nyquist column (which has no mirror) only exists at an even width, and
+    an off-by-one there double-counts the highest frequencies, which are
+    exactly the ones the cutoff is read from."""
+    for h, w in ((64, 64), (63, 64), (64, 63), (61, 67), (128, 50), (3, 3), (4, 5)):
+        gray = make_gray(h, w, seed=h * 100 + w)
+        full = np.abs(np.fft.fftshift(np.fft.fft2(gray))) ** 2
+        yy, xx = np.indices((h, w))
+        r_full = np.sqrt((xx - w // 2) ** 2 + (yy - h // 2) ** 2).astype(np.int32)
+        want = np.bincount(r_full.ravel(), full.ravel())
+
+        half = ciq._half_power_spectrum(gray)
+        rows = np.arange(h)
+        dy2 = np.minimum(rows, h - rows) ** 2
+        dx2 = np.arange(w // 2 + 1) ** 2
+        r_half = np.sqrt(dx2[None, :] + dy2[:, None]).astype(np.int32)
+        got = np.bincount(r_half.ravel(), half.ravel())
+
+        assert half.shape == (h, w // 2 + 1), (h, w, half.shape)
+        assert got.shape == want.shape and np.allclose(got, want, rtol=1e-9, atol=1e-6 * want.max()), (h, w)
+    print("  ok  half-spectrum ring sums equal the full spectrum's at odd and even sizes")
+
+
 def main() -> None:
     tests = [
         ("small image never invokes resize", test_small_image_never_invokes_resize),
@@ -194,6 +220,7 @@ def main() -> None:
         ("boundary dimension is not downsampled", test_boundary_dimension_is_not_downsampled),
         ("extreme aspect ratio returns instead of raising", test_extreme_aspect_ratio_returns_instead_of_raising),
         ("short side of exactly three still measures", test_short_side_of_exactly_three_still_measures),
+        ("half spectrum sums like the full one", test_half_spectrum_sums_like_the_full_one),
     ]
     for name, fn in tests:
         try:

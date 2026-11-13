@@ -906,15 +906,16 @@ def store_result(cache: dict, p: Path, st: os.stat_result, result: dict) -> None
 #
 # The price is peak RSS measured per decode route (decode_plan), rounded up
 # so it stays an upper bound -- under-pricing is what swaps a 16 GB machine.
-# Measured on a 24 GB / 10-core M4, 24 to 102 MP: an in-place JPEG peaks at
-# ~9.3 B/px plus ~150 MB that doesn't scale (the FFT at its 2048 px cap);
-# the plain cv2 decode (PNG, TIFF, a JPEG EXIF rotates sideways) at ~17;
-# HEIC through PIL at ~29. The in-place route used to be ~21 like the rest:
-# halving it is what lets twice as many 100 MP files analyze at once --
-# 28 of them went from 12.4 s to 6.7 s. Concurrency itself is not the
-# lever: forcing 6-10 of the old 2 GB analyses past the budget spent 11-25 s
-# of system time in page faults and finished slower than 3.
-ANALYZE_BYTES_PER_PIXEL = {"in_place": 10, "cv2": 18, "pil": 30}
+# Measured on a 24 GB / 10-core M4 at 24 and 102 MP: an in-place JPEG peaks
+# at ~5.7 B/px plus ~60 MB that doesn't scale (the FFT at its 2048 px cap);
+# the plain cv2 decode (PNG, TIFF, a JPEG EXIF rotates sideways) at ~11.6;
+# HEIC through PIL at ~29. Twice the in-place route has come down -- ~21,
+# then ~9.3 once the decode shared the gray buffer, now this, with no metric
+# making a second full-size array -- and each time more 100 MP files fit a
+# small machine's budget at once. Concurrency itself is not the lever:
+# forcing 6-10 of the old 2 GB analyses past the budget spent 11-25 s of
+# system time in page faults and finished slower than 3.
+ANALYZE_BYTES_PER_PIXEL = {"in_place": 6, "cv2": 12, "pil": 30}
 ANALYZE_FIXED_BYTES = 192 * 1024 * 1024
 ANALYZE_MEMORY_BUDGET = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 3
 _analyze_slots = threading.Condition()

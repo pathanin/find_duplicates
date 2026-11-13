@@ -13,6 +13,7 @@ Optional (for BRISQUE/NIQE/MUSIQ no-reference scores):
     pip install pyiqa torch
 """
 
+import math
 import sys
 import cv2
 import numpy as np
@@ -189,10 +190,80 @@ def _gray_and_brisque(path):
     return gray, brisque
 
 
+def _area_weights(ssize, dsize):
+    """cv2's INTER_AREA weights for shrinking *ssize* samples to *dsize*, as
+    [(first source index, float32 weights)] per output sample -- the same
+    table resize.cpp's computeResizeAreaTab builds, 1e-3 edge tolerance and
+    all, so the only difference left is the order the products are summed."""
+    scale = 1.0 / (dsize / ssize)
+    tab = []
+    for d in range(dsize):
+        f1 = d * scale
+        f2 = f1 + scale
+        cell = min(scale, ssize - f1)
+        s2 = min(math.floor(f2), ssize - 1)
+        s1 = min(math.ceil(f1), s2)
+        first, weights = s1, []
+        if s1 - f1 > 1e-3:
+            first = s1 - 1
+            weights.append((s1 - f1) / cell)
+        weights += [1.0 / cell] * (s2 - s1)
+        if f2 - s2 > 1e-3:
+            weights.append(min(f2 - s2, 1.0, cell) / cell)
+        tab.append((first, np.array(weights, np.float32)))
+    return tab
+
+
+# Output rows area_downscale collapses per BLAS call.
+_AREA_ROWS_PER_CALL = 16
+
+
+def area_downscale(gray, width, height):
+    """cv2.resize(gray, (width, height), interpolation=cv2.INTER_AREA) for a
+    float32 image, several times faster when it shrinks a big one.
+
+    cv2's general INTER_AREA walks every source pixel through a weight table
+    one scalar at a time: 90 ms on 24 MP, 150-200 ms on 45 MP, and analyze()
+    does it twice -- together that was about half of an analysis, more than
+    the JPEG decode. Area averaging is separable, so the rows are collapsed
+    first, as a small weight matrix times the band of source rows under a
+    few output rows (BLAS, one pass over the image at memory speed), and cv2
+    is left the columns of an image already *height* rows tall. 24 MP to
+    512x512: 89 ms -> 13 ms; to 2048 wide: 93 -> 28.
+
+    A band of output rows per call rather than one: the product is the same
+    (the extra weights are zeros), but numpy drops and retakes the GIL
+    around each call, and a pool of threads each making two thousand
+    microsecond-long calls per image spends its time handing the GIL around.
+
+    Same weights as cv2, summed in a different order, so not bit-identical:
+    pixels differ in the last float32 bit or two (~6e-7 relative), sharpness
+    by ~2e-7. That is the drift load_gray's float32 switch already accepted,
+    five orders below the sub-1% drift _load_bgr's comment warns about.
+    tests/test_area_downscale.py holds it there.
+
+    Anything that isn't a float32 shrink on both axes goes to cv2 unchanged:
+    it answers an enlargement with a different (linear) filter altogether."""
+    h, w = gray.shape
+    if gray.dtype != np.float32 or not (h > height and w >= width):
+        return cv2.resize(gray, (width, height), interpolation=cv2.INTER_AREA)
+    table = _area_weights(h, height)
+    rows = np.empty((height, w), np.float32)
+    for d in range(0, height, _AREA_ROWS_PER_CALL):
+        band = table[d:d + _AREA_ROWS_PER_CALL]
+        lo = band[0][0]
+        hi = band[-1][0] + len(band[-1][1])
+        weights = np.zeros((len(band), hi - lo), np.float32)
+        for i, (first, row_weights) in enumerate(band):
+            weights[i, first - lo:first - lo + len(row_weights)] = row_weights
+        np.dot(weights, gray[lo:hi], out=rows[d:d + len(band)])
+    return cv2.resize(rows, (width, height), interpolation=cv2.INTER_AREA)
+
+
 def laplacian_sharpness(gray, target_size=(512, 512)):
     """Scale-normalized sharpness. Resize to a common size first,
     since Laplacian variance is not comparable across resolutions."""
-    resized = cv2.resize(gray, target_size, interpolation=cv2.INTER_AREA)
+    resized = area_downscale(gray, *target_size)
     # CV_32F, matching gray's dtype -- cv2.Laplacian doesn't support a
     # float32 source with a float64 destination depth.
     lap = cv2.Laplacian(resized, cv2.CV_32F)
@@ -202,34 +273,28 @@ def laplacian_sharpness(gray, target_size=(512, 512)):
     return float(lap.var())
 
 
-def _power_spectrum(gray):
-    """Radially-symmetric power spectrum |FFT|^2, via whichever backend is
-    actually fast for these dimensions.
+def _half_power_spectrum(gray):
+    """|FFT|^2 of a real image over the half-plane rfft2 computes, with the
+    columns whose mirror image it leaves out counted twice -- so summing this
+    over any set of frequencies that is symmetric about the origin (a ring)
+    gives what the full spectrum would.
 
-    cv2.dft is ~1.7x faster than np.fft.fft2 and, like every other cv2 call
-    in this codebase, properly releases the GIL (numpy's FFT only partially
-    does, capping thread-pool scaling) -- but only when both dimensions are
-    already DFT-efficient. OpenCV's DFT degrades badly otherwise: measured
-    up to ~24x *slower* than np.fft (3.2s vs 0.13s on a 2039x2039 array,
-    2039 being prime) on sizes with large prime factors, since np.fft.fft2
-    always runs Bluestein's algorithm (guaranteed O(n log n)) while cv2.dft
-    does not. cv2.getOptimalDFTSize(n) == n exactly when n is 5-smooth
-    (only 2/3/5 as prime factors) -- the sizes cv2.dft handles efficiently --
-    so that equality is used as the routing check rather than guessing from
-    the raw dimension. effective_resolution()'s downsample-to-2048 step
-    produces arbitrary post-scale dimensions on the non-capped axis, and
-    un-downsampled images carry whatever native dimensions the source photo
-    has, so this check is live in real usage, not just a defensive-only
-    branch -- verified via tests/Test-image's real photos (none of which
-    happen to hit the slow case) plus direct synthetic timing at prime
-    sizes."""
-    if cv2.getOptimalDFTSize(gray.shape[0]) == gray.shape[0] and cv2.getOptimalDFTSize(gray.shape[1]) == gray.shape[1]:
-        dft = cv2.dft(gray, flags=cv2.DFT_COMPLEX_OUTPUT)
-        dft_shift = np.fft.fftshift(dft, axes=(0, 1))
-        return dft_shift[..., 0].astype(np.float64) ** 2 + dft_shift[..., 1].astype(np.float64) ** 2
-    f = np.fft.fft2(gray)
-    fshift = np.fft.fftshift(f)
-    return np.abs(fshift) ** 2
+    A real image's spectrum is its own mirror: the full FFT computes every
+    coefficient twice, then fftshift, abs and the radial sum each walk both
+    copies. rfft2 on the 2048-capped image is 11 ms against fft2's 35, and
+    everything downstream handles half the data. This step was half of
+    analyze()'s wall time on a busy thread pool, where its big temporaries
+    hurt most. Works at any size: numpy's FFT has no slow dimensions (the
+    cv2.dft this replaced was only fast on 5-smooth ones, and slower than
+    this even there).
+
+    Column 0 is its own mirror, and so is the Nyquist column of an even
+    width; every other column stands for two."""
+    f = np.fft.rfft2(gray)
+    power = f.real ** 2
+    power += f.imag ** 2
+    power[:, 1:(gray.shape[1] + 1) // 2] *= 2
+    return power
 
 
 def effective_resolution(gray):
@@ -254,19 +319,20 @@ def effective_resolution(gray):
     if max(h, w) > EFFECTIVE_RES_MAX_PX:
         scale = EFFECTIVE_RES_MAX_PX / max(h, w)
         new_h, new_w = max(1, int(h * scale)), max(1, int(w * scale))
-        gray = cv2.resize(gray, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        gray = area_downscale(gray, new_w, new_h)
         h, w = gray.shape
         if h < 3 or w < 3:
             return 0.0, 0.0  # extreme aspect ratio: too thin after the cap
 
-    power = _power_spectrum(gray)
+    power = _half_power_spectrum(gray)
 
     cy, cx = h // 2, w // 2
-    # Broadcast two 1-D squared-offset arrays instead of np.indices' two full
-    # h*w int64 grids: same int64 arithmetic and same float64 sqrt, so the
-    # result is bit-identical, at ~1.7x the speed and one fewer big temporary.
-    dx2 = (np.arange(w) - cx) ** 2
-    dy2 = (np.arange(h) - cy) ** 2
+    # Each coefficient's distance from zero frequency, as two broadcast 1-D
+    # squared-offset arrays rather than full index grids. Unshifted FFT
+    # order: row i is frequency i or i - h, whichever is nearer zero.
+    rows = np.arange(h)
+    dy2 = np.minimum(rows, h - rows) ** 2
+    dx2 = np.arange(w // 2 + 1) ** 2
     r = np.sqrt(dx2[None, :] + dy2[:, None]).astype(np.int32)
     max_r = min(cx, cy)
 
@@ -292,62 +358,87 @@ def effective_resolution(gray):
     return cutoff_fraction, equivalent_pixels
 
 
-def _full_size_scratch(out, rows, cols):
-    """A C-contiguous (rows, cols) float32 view over *out*'s memory, so one
-    full-size scratch array serves every step that needs one, in turn. A
-    prefix of the flat buffer rather than a slice: a strided view would sum
-    in a different order under .mean() and stop being bit-identical."""
-    return out.reshape(-1)[: rows * cols].reshape(rows, cols)
+# Rows per pass in noise_estimate and blockiness_score: about 4 MB of float32
+# pixels -- small enough to stay in cache between the calls that share a
+# tile, large enough that a 24 MP image is a few dozen calls rather than
+# hundreds (see area_downscale on why call count matters) -- and a multiple
+# of the 8-row JPEG block.
+def _tile_rows(w):
+    return max(8, (1 << 20) // max(w, 1) // 8 * 8)
 
 
-def noise_estimate(gray, out=None):
-    """Fast noise sigma estimate (Immerkaer's method). *out*, if given, is a
-    float32 array of gray's shape to filter into instead of allocating."""
+def noise_estimate(gray):
+    """Fast noise sigma estimate (Immerkaer's method).
+
+    Filtered a tile of rows at a time into a tile-sized buffer, not whole
+    into a second full-size array: every pixel's filtered value is the same
+    (each tile carries the row above and below it), but the image is read
+    from memory once instead of read, written and read again -- and memory
+    traffic, not arithmetic, is what a pool of these waits on. It also means
+    analyze() holds one full-size array, not two."""
     h, w = gray.shape
     if h < 3 or w < 3:
         return 0.0  # noise indistinguishable from signal at this size
     M = [[1, -2, 1], [-2, 4, -2], [1, -2, 1]]
     # float32, matching gray's dtype -- cv2.filter2D with ddepth=-1 (same
     # depth as source) needs the kernel's dtype to match the source's.
-    M = np.array(M, dtype=np.float32)
-    conv = cv2.filter2D(gray, -1, M, dst=out)
-    # cv2.norm(..., NORM_L1), not np.sum(np.abs(conv)): fuses the abs and the
-    # reduction into one C call instead of two full-array numpy passes (one
-    # to build the abs() temporary, one to sum it) -- ~2.7x faster, verified
-    # against real photos in tests/Test-image at 0 relative drift.
-    l1 = cv2.norm(conv, cv2.NORM_L1)
+    M = np.array(M, dtype=gray.dtype)
+    step = _tile_rows(w)
+    buf = np.empty((min(h, step + 2), w), gray.dtype)
+    l1 = 0.0
+    for a in range(0, h, step):
+        b = min(a + step, h)
+        lo, hi = max(a - 1, 0), min(b + 1, h)
+        conv = cv2.filter2D(gray[lo:hi], -1, M, dst=buf[:hi - lo])
+        # cv2.norm(..., NORM_L1), not np.sum(np.abs(conv)): fuses the abs and
+        # the reduction into one C call instead of two numpy passes.
+        l1 += cv2.norm(conv[a - lo:b - lo], cv2.NORM_L1)
     sigma = l1 * np.sqrt(0.5 * np.pi) / (6 * (w - 2) * (h - 2))
     return sigma
 
 
-def blockiness_score(gray, block_size=8, out=None):
+def blockiness_score(gray, block_size=8):
     """Detects JPEG-style blocking artifacts by measuring discontinuity
-    strength at block boundaries vs within blocks. *out*, if given, is a
-    float32 array of gray's shape to hold the differences instead of
-    allocating."""
+    strength at block boundaries vs within blocks.
+
+    Each mean absolute difference is one cv2.norm(a, b, NORM_L1) between two
+    shifted views -- subtract, abs and sum in a single call that writes
+    nothing -- taken a tile of rows at a time so the strided boundary views
+    are copied out of cache rather than gathered from all over the image.
+    The sums accumulate in float64, where the full-size float32 difference
+    arrays this replaced were averaged in float32: same quantity, agreeing
+    to ~1e-6 (tests/test_analyze_in_place.py)."""
     h, w = gray.shape
-    boundary_cols = np.arange(block_size - 1, w - 1, block_size)
-    boundary_rows = np.arange(block_size - 1, h - 1, block_size)
-    if out is None:
-        out = np.empty_like(gray)
+    n_cols = len(range(block_size - 1, w - 1, block_size))
+    n_rows = len(range(block_size - 1, h - 1, block_size))
+    step = max(block_size, _tile_rows(w) // block_size * block_size)
+    sum_h = sum_v = edge_h = edge_v = 0.0
+    for a in range(0, h, step):
+        b = min(a + step, h)
+        tile = gray[a:b]
+        if w > 1:
+            sum_h += cv2.norm(tile[:, 1:], tile[:, :-1], cv2.NORM_L1)
+        if n_cols:
+            edge_h += cv2.norm(tile[:, block_size::block_size], tile[:, block_size - 1:-1:block_size], cv2.NORM_L1)
+        # Row pairs (y - 1, y) for y in this tile; the tile above lends y = a.
+        lo = max(a - 1, 0)
+        above = gray[lo:b]
+        if len(above) > 1:
+            sum_v += cv2.norm(above[1:], above[:-1], cv2.NORM_L1)
+        # Tiles start on a block row, so the boundary pairs are every
+        # block_size-th from the first (row 0 has nothing above it).
+        first = (a if a else block_size) - lo
+        if first < len(above):
+            edge_v += cv2.norm(above[first::block_size], above[first - 1:-1:block_size], cv2.NORM_L1)
 
-    # cv2.absdiff, not np.abs(np.diff(...)): fuses the subtract and the abs
-    # into one C call instead of two full-array numpy passes -- ~2.3-2.5x
-    # faster, verified against real photos in tests/Test-image at ~1e-7
-    # relative drift. One direction at a time, in the same scratch: each
-    # diff is a full-size float32 array, and holding both was analyze()'s
-    # memory peak.
-    diff = cv2.absdiff(gray[:, 1:], gray[:, :-1], dst=_full_size_scratch(out, h, w - 1))
-    boundary_energy_h = diff[:, boundary_cols].mean() if len(boundary_cols) else 0
-    overall_h = diff.mean()
-    diff = cv2.absdiff(gray[1:, :], gray[:-1, :], dst=_full_size_scratch(out, h - 1, w))
-    boundary_energy_v = diff[boundary_rows, :].mean() if len(boundary_rows) else 0
-    overall_v = diff.mean()
+    def mean(total, count):
+        return total / count if count else 0.0
 
+    overall_h = mean(sum_h, h * (w - 1))
+    overall_v = mean(sum_v, (h - 1) * w)
+    boundary_energy_h = mean(edge_h, h * n_cols)
+    boundary_energy_v = mean(edge_v, n_rows * w)
     score = ((boundary_energy_h - overall_h) + (boundary_energy_v - overall_v)) / 2
-    # float(): the .mean() calls above run on float32 arrays now, so score is
-    # np.float32 -- unlike np.float64, not JSON-serializable (see
-    # laplacian_sharpness for the same fix and why it matters).
     return float(max(score, 0))
 
 
@@ -410,17 +501,14 @@ def niqe_score(path):
 
 
 def analyze(path):
-    # Peak memory is two full-size float32 arrays: the gray, and one scratch
-    # the noise filter and both blockiness diffs take turns in (21 B/px down
-    # to 9 on a 100 MP JPEG). The metrics are independent, so neither the
-    # shared scratch nor brisque moving first changes any value.
+    # Peak memory is the gray plus its 8-bit source, mid-decode: none of the
+    # metrics makes a second full-size array (noise and blockiness work a
+    # tile at a time, the two downscales a row at a time).
     gray, brisque = _gray_and_brisque(path)
     sharpness = laplacian_sharpness(gray)
     cutoff_fraction, eq_px = effective_resolution(gray)
-    scratch = np.empty_like(gray)
-    noise = noise_estimate(gray, out=scratch)
-    blockiness = blockiness_score(gray, out=scratch)
-    del scratch
+    noise = noise_estimate(gray)
+    blockiness = blockiness_score(gray)
     niqe = niqe_score(path)
 
     return {
