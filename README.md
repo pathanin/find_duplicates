@@ -75,4 +75,4 @@ python3 tests/test_auto_mode.py
 python3 tests/test_unapply_crash_safety.py
 ```
 
-See `CLAUDE.md` for the full test list.
+See `AGENTS.md` for the full test list.

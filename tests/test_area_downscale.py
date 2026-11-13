@@ -8,7 +8,7 @@ BLAS and leaves cv2 only the columns. It builds cv2's own weight table, so
 the result differs from cv2's only in summation order -- the last bit or two
 of a float32.
 
-That bound is the point of this file. The scoring trap in CLAUDE.md is about
+That bound is the point of this file. The scoring trap in AGENTS.md is about
 drift: score_group min-max normalizes within a group, so a metric that moves
 by a fraction of a percent can flip a suggested pick, and --auto moves files
 on it. A "faster resize" that was merely close -- a different filter, an

@@ -117,7 +117,7 @@ METRIC_DESCRIPTIONS = {
 }
 
 # Weighted metrics that normally produce no value at all: their packages are
-# deliberately not installed (see CLAUDE.md), so the help sheet lists them as
+# deliberately not installed (see AGENTS.md), so the help sheet lists them as
 # not counting unless a scan actually produced one.
 OPTIONAL_METRICS = {"brisque", "niqe"}
 
@@ -1062,7 +1062,7 @@ def store_result(cache: dict, p: Path, st: os.stat_result, result: dict) -> None
 
 
 # analyze() works on the full-resolution image (the metrics must; see the
-# scoring trap in CLAUDE.md), so its memory scales with pixel count. One
+# scoring trap in AGENTS.md), so its memory scales with pixel count. One
 # thread per core of 100 MP photos swapped a 24 GB Mac to a crawl, so
 # _analyze_one admits work against a byte budget instead: a third of RAM.
 # Ordinary 12-24 MP photos still run one per core; only huge ones queue.

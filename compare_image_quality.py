@@ -78,7 +78,7 @@ def _load_bgr(path):
     # near-duplicate groups it moved the suggested pick in 5 of them, with no
     # evidence either arm picks better. suggested_idx is what --auto moves
     # files on. Not worth 4 ms. (tests/Test-image cannot show this -- see the
-    # note in CLAUDE.md's Traps about why it is blind to scoring changes.)
+    # note in AGENTS.md's Traps about why it is blind to scoring changes.)
     img = cv2.imread(path, cv2.IMREAD_COLOR)
     if img is None:
         img = _load_bgr_via_pil(path)

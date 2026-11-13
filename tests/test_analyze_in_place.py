@@ -14,7 +14,7 @@ What gets it there is cv2.imread's dst overload, which decodes in place but
 says nothing on failure: a missing, corrupt or unsupported file hands back
 the untouched buffer, and scoring that would rank photos on garbage.
 _imread_into presets a marker in the last row to tell. And the scoring trap
-in CLAUDE.md applies in full -- a metric that drifts at all can flip a
+in AGENTS.md applies in full -- a metric that drifts at all can flip a
 suggested pick -- so the decode is compared against the plain one bit for
 bit rather than within a tolerance, and the tiled metrics against the
 full-array arithmetic they replaced.
