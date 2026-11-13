@@ -250,14 +250,177 @@ def _load_gray_via_pil(p: Path) -> np.ndarray | None:
         return None
 
 
+# A Huffman table holding nothing but the 15 end-of-band-run symbols, each a
+# 4-bit code equal to its run category -- all _empty_ac_scan needs.
+_EOB_RUN_DHT = (b"\xff\xc4" + (2 + 1 + 16 + 15).to_bytes(2, "big") + b"\x10"
+                + bytes([0, 0, 0, 15] + [0] * 12) + bytes(r << 4 for r in range(15)))
+
+
+def _empty_ac_scan(component_id: int, blocks: int) -> bytes:
+    """A progressive AC scan declaring every AC coefficient of *blocks*
+    blocks to be zero: a few dozen bytes of end-of-band runs, up to 32767
+    blocks apiece, coded with _EOB_RUN_DHT."""
+    bits = nbits = 0
+    while blocks:
+        category = min(blocks.bit_length() - 1, 14)
+        run = min(blocks, (2 << category) - 1)
+        bits = (bits << 4 | category) << category | (run - (1 << category))
+        nbits += 4 + category
+        blocks -= run
+    pad = -nbits % 8
+    bits = bits << pad | (1 << pad) - 1  # pad with 1s, as the format requires
+    body = bits.to_bytes((nbits + pad) // 8, "big").replace(b"\xff", b"\xff\x00")
+    return b"\xff\xda\x00\x08\x01" + bytes([component_id, 0x00, 1, 63, 0x00]) + body
+
+
+def _progressive_dc_stream(data: bytes) -> bytes | None:
+    """*data*, a progressive JPEG, with its AC scans cut out -- or None for
+    anything this doesn't handle, which then decodes the ordinary way.
+
+    A 1/8-scale decode keeps one value per 8x8 block: its DC coefficient.
+    A baseline JPEG interleaves DC and AC, so there is nothing to skip. A
+    progressive one stores them in separate scans, DC first, and the DC
+    scans are a small part of the file -- yet libjpeg entropy-decodes every
+    scan whatever scale it was asked for. Hashing a 48 MP progressive JPEG
+    took 185 ms, against 68 for a baseline file with more bytes in it, and
+    a folder of them was nearly all of step 1.
+
+    So the DC scans are kept as they are, and each component gets one
+    stand-in AC scan saying "all zero" (_empty_ac_scan). The stand-ins are
+    not optional: handed DC alone, libjpeg takes the image for a partial
+    download and smooths block edges to hide it, which moved pixels by up to
+    49 levels. Told the AC is known, it doesn't, and the result is the same
+    1/8 image as from the whole file, bit for bit -- 38 ms.
+
+    Refused, and so left to the full decode: anything but Huffman-coded
+    progressive (SOF2), restart intervals (a run can't cross one), a scan
+    mixing DC with AC, and any stream that doesn't parse cleanly to its end
+    marker. tests/test_progressive_hash.py."""
+    n = len(data)
+    if n < 4 or data[0] != 0xFF or data[1] != 0xD8:
+        return None
+    out = [data[:2]]
+    i = 2
+    frame = markers = None
+    dropped = False
+    while True:
+        if i + 2 > n or data[i] != 0xFF:
+            return None
+        m = data[i + 1]
+        if m == 0xFF:  # fill byte before a marker
+            i += 1
+            continue
+        if m == 0xD9:  # end of image
+            break
+        if i + 4 > n:
+            return None
+        length = int.from_bytes(data[i + 2:i + 4], "big")
+        if length < 2 or i + 2 + length > n:
+            return None
+        if m == 0xDD:  # restart interval
+            return None
+        if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):  # a frame header
+            if m != 0xC2 or frame is not None:
+                return None
+            frame = data[i + 4:i + 2 + length]
+        if m != 0xDA:  # every segment but a scan is kept, tables included
+            out.append(data[i:i + 2 + length])
+            i += 2 + length
+            continue
+        if frame is None:
+            return None
+        ncomp = data[i + 4]
+        if length != 6 + 2 * ncomp:
+            return None
+        ss, se = data[i + 5 + 2 * ncomp], data[i + 6 + 2 * ncomp]
+        if markers is None:
+            # Where each scan's entropy-coded data ends: the next 0xFF that
+            # isn't a stuffed zero, a fill byte or a restart marker. One
+            # numpy pass over the file rather than a Python loop over it.
+            a = np.frombuffer(data, np.uint8)
+            ff = np.flatnonzero(a[i:n - 1] == 0xFF) + i
+            following = a[ff + 1]
+            markers = ff[(following != 0) & (following != 0xFF) & ((following < 0xD0) | (following > 0xD7))]
+        k = int(np.searchsorted(markers, i + 2 + length))
+        if k == len(markers):
+            return None  # the scan runs off the end of the file
+        end = int(markers[k])
+        if ss == 0 and se == 0:
+            out.append(data[i:end])
+        elif ss == 0:
+            return None
+        else:
+            dropped = True
+        i = end
+    if not dropped or frame is None or len(frame) < 6:
+        return None
+    height, width, ncomp = int.from_bytes(frame[1:3], "big"), int.from_bytes(frame[3:5], "big"), frame[5]
+    if not height or not width or not ncomp or len(frame) != 6 + 3 * ncomp:
+        return None
+    comps = [(frame[6 + 3 * c], frame[7 + 3 * c] >> 4, frame[7 + 3 * c] & 15) for c in range(ncomp)]
+    if any(not h or not v for _, h, v in comps):
+        return None
+    hmax, vmax = max(h for _, h, _ in comps), max(v for _, _, v in comps)
+    out.append(_EOB_RUN_DHT)
+    for component_id, h, v in comps:
+        # A component's own block grid: its sampled size, rounded up to 8.
+        blocks_wide = -(-(-(-width * h // hmax)) // 8)
+        blocks_high = -(-(-(-height * v // vmax)) // 8)
+        out.append(_empty_ac_scan(component_id, blocks_wide * blocks_high))
+    out.append(b"\xff\xd9")
+    return b"".join(out)
+
+
+def _is_progressive_jpeg(f) -> bool:
+    """Whether the open file is a Huffman progressive JPEG, from its segment
+    headers alone -- a few small reads, so a baseline file (most of them)
+    costs nothing extra to find out about."""
+    if f.read(2) != b"\xff\xd8":
+        return False
+    while True:
+        head = f.read(4)
+        if len(head) < 4 or head[0] != 0xFF:
+            return False
+        m = head[1]
+        if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+            return m == 0xC2
+        if m == 0xDA or 0xD0 <= m <= 0xD9:
+            return False
+        length = int.from_bytes(head[2:], "big")
+        if length < 2:
+            return False
+        f.seek(length - 2, os.SEEK_CUR)
+
+
+def _progressive_dc_gray(p: Path) -> np.ndarray | None:
+    """The 1/8-scale grayscale decode of a progressive JPEG from its DC
+    scans alone (see _progressive_dc_stream), identical to the plain reduced
+    decode. None for any other file, or one it can't take apart."""
+    try:
+        with open(p, "rb") as f:
+            if not _is_progressive_jpeg(f):
+                return None
+            f.seek(0)
+            stream = _progressive_dc_stream(f.read())
+        if stream is None:
+            return None
+        return cv2.imdecode(np.frombuffer(stream, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_8)
+    except (OSError, cv2.error):
+        return None
+
+
 def load_hash_gray(p: Path) -> np.ndarray | None:
     """Grayscale decode for perceptual hashing. Uses a 1/8-scale DCT decode
     for speed (skips full-resolution JPEG decode just to shrink it to 32x32
     afterwards); falls back to a full decode when the image is small enough
-    that the reduced decode would land below what the hash needs. Formats
-    cv2 can't decode at all (e.g. HEIC/HEIF) fall through both cv2 attempts
-    as None and get a full PIL-based decode instead."""
-    img = cv2.imread(str(p), cv2.IMREAD_REDUCED_GRAYSCALE_8)
+    that the reduced decode would land below what the hash needs. A
+    progressive JPEG gets the same 1/8 image from a fraction of its bytes
+    (_progressive_dc_gray). Formats cv2 can't decode at all (e.g.
+    HEIC/HEIF) fall through both cv2 attempts as None and get a full
+    PIL-based decode instead."""
+    img = _progressive_dc_gray(p)
+    if img is None:
+        img = cv2.imread(str(p), cv2.IMREAD_REDUCED_GRAYSCALE_8)
     if img is None or min(img.shape) < MIN_REDUCED_DECODE_SIDE:
         img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
     if img is None:
