@@ -805,6 +805,9 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
                 raise HTTPException(404, "no such group")
             g = session.groups[i]
             p = session.params
+            # Before the attempt: a confirm that fails is still the reviewer
+            # choosing this pick, and the trust must not decide it for them.
+            session.hand_decided.add(i)
             try:
                 if g.status == "confirmed":
                     if pick_needs_reapply(session.manifest, i, g):
@@ -828,7 +831,6 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             # Only once it went through: confirmed by hand, it's the
             # reviewer's own decision now, not the trust's.
             session.bulk_confirmed.discard(i)
-            session.hand_decided.add(i)
             return _decided(session, i, g)
 
     @app.post("/api/group/{i}/skip")

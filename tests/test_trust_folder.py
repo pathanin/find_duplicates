@@ -22,7 +22,7 @@ touches are locked here:
   - POST /api/trust-folder carries confirm-identical's guards (stale ?g=,
     mid-rescan), refuses a folder that doesn't currently qualify, moves
     nothing under dry run, and one group's failure doesn't stop the rest;
-  - a group a failed /confirm left half-moved is unapplied before the trust
+  - a group a failed trust left half-moved is unapplied before the retry
     re-applies it, or the files that first attempt moved drop out of the
     manifest (and the re-move of a file already gone raises).
 
@@ -536,6 +536,35 @@ def test_an_undone_group_is_not_trusted_again() -> None:
         print("  ok  a group undone by hand stays out of the next trust")
 
 
+def test_a_failed_hand_confirm_stays_the_reviewers() -> None:
+    """A confirm that fails leaves the group pending, pick on the suggestion
+    -- untouched to look at. The reviewer chose it all the same, and the
+    trust must not move the file they asked to keep."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            session = app.state.session
+            i = ix["against"]  # suggested pick is the Exports file
+            g = session.groups[i]
+            assert g.paths[g.suggested_idx] == lib["against"][1]
+
+            def broken(*a, **kw):
+                raise OSError("disk full")
+
+            with mock.patch.object(web, "apply_pick", broken):
+                assert client.post(f"/api/group/{i}/confirm", params={"token": TOKEN}).status_code == 500
+            assert g.status == "pending" and g.current_pick == g.suggested_idx
+            r = _trust(client, "Originals")
+            assert r.status_code == 200, r.text
+            assert g.status == "pending" and all(p.exists() for p in lib["against"]), "the reviewer's pick must stand"
+        print("  ok  a hand confirm that failed keeps the group out of the trust")
+
+
 def test_trust_only_runs_on_the_offer_it_showed() -> None:
     """The button shows a count; the server recomputes the plan when the
     request lands. If they no longer match, nothing moves."""
@@ -585,10 +614,12 @@ def test_failed_skip_keeps_the_group_the_trusts() -> None:
 
 
 def test_half_moved_group_is_unapplied_first() -> None:
-    """A /confirm that failed partway leaves the group pending with a
+    """A trust that failed partway on a group leaves it pending with a
     manifest entry for the files it did move. apply_pick drops that entry
-    unread, so without an unapply first the trust would lose the record of
-    them -- and in fact raise, re-moving a file that's already gone."""
+    unread, so without an unapply first the retry would lose the record of
+    them -- and in fact raise, re-moving a file that's already gone. (A
+    hand /confirm that failed the same way is the reviewer's, and the trust
+    leaves it alone: test_a_failed_hand_confirm_stays_the_reviewers.)"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         lib = _library(root)
@@ -598,23 +629,26 @@ def test_half_moved_group_is_unapplied_first() -> None:
             ix = _index(app, lib)
             _win_all(client, app, lib, ix)
             i = ix["three"]
+            outside = {str(p) for p in lib["three"][1:]}
             real_move = dc.shutil.move
             calls = []
 
             def fail_second(src, dst):
-                calls.append(src)
-                if len(calls) == 2:
-                    raise OSError("disk full")
+                if str(src) in outside:
+                    calls.append(src)
+                    if len(calls) == 2:
+                        raise OSError("disk full")
                 return real_move(src, dst)
 
             with mock.patch.object(dc.shutil, "move", fail_second):
-                assert client.post(f"/api/group/{i}/confirm", params={"token": TOKEN}).status_code == 500
+                r = _trust(client, "Originals")
+            assert r.json()["failed"] == 1 and r.json()["failures"][0]["group"] == i, r.text
             session = app.state.session
             assert session.groups[i].status == "pending"
             assert len(next(m for m in session.manifest if m["group"] == i)["moved"]) == 1
 
             r = _trust(client, "Originals")
-            assert r.status_code == 200 and r.json()["failed"] == 0, r.text
+            assert r.status_code == 200 and r.json()["failed"] == 0 and r.json()["confirmed"] == 1, r.text
             kept, *moved = lib["three"]
             assert kept.exists() and not any(p.exists() for p in moved)
             entries = [m for m in session.manifest if m["group"] == i]
@@ -642,6 +676,7 @@ def main() -> None:
         test_decisions_carry_the_offer,
         test_failed_skip_keeps_the_group_the_trusts,
         test_trust_only_runs_on_the_offer_it_showed,
+        test_a_failed_hand_confirm_stays_the_reviewers,
         test_an_undone_group_is_not_trusted_again,
         test_half_moved_group_is_unapplied_first,
     ]

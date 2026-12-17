@@ -636,10 +636,10 @@ async function trustFolder() {
       body: JSON.stringify({ folder, groups, files }),
     });
     const dry = !!(state.params && state.params.dry_run);
-    const files = `${r.files_moved} file${r.files_moved === 1 ? "" : "s"}`;
+    const moved = `${r.files_moved} file${r.files_moved === 1 ? "" : "s"}`;
     showReceipt(dry
-      ? `Dry run: trusting ${folder}/ would keep its files in ${groupWord(r.confirmed)} and move ${files}. Nothing was moved.`
-      : `Trusted ${folder}/: kept its files in ${groupWord(r.confirmed)}, ${files} (${humanSize(r.bytes_moved)}) moved.`, -1);
+      ? `Dry run: trusting ${folder}/ would keep its files in ${groupWord(r.confirmed)} and move ${moved}. Nothing was moved.`
+      : `Trusted ${folder}/: kept its files in ${groupWord(r.confirmed)}, ${moved} (${humanSize(r.bytes_moved)}) moved.`, -1);
     if (r.failed) showToast(`${groupWord(r.failed)} couldn't be applied and stayed pending: ${r.failures[0].error}`, true);
     await refreshState();
     const open = state.activeIndex >= 0 && state.groups[state.activeIndex];
