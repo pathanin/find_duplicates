@@ -166,7 +166,37 @@ def test_wins_must_reach_the_branch_a_file_is_in() -> None:
     # A subfolder that has lost is never trusted through.
     lost = [_group(["Photos/2019/RAW/l.jpg", "Exports/2019/l.jpg"], pick=1, status="confirmed")]
     assert dc.trust_plan(wins + lost + raw, ROOT, ("Photos",)) == []
+    # New siblings: Thumbs/ next to the years, or under a new year. The
+    # years vary, so a new year is in reach; RAW/ never did, and no win
+    # ever kept a file one level down.
+    siblings = [
+        _group(["Exports/t.jpg", "Photos/Thumbs/t.jpg"]),
+        _group(["Exports/u.jpg", "Photos/2021/Thumbs/u.jpg"]),
+        _group(["Photos/2021/RAW/v.jpg", "Exports/2021/v.jpg"]),
+    ]
+    assert [i for i, _ in dc.trust_plan(wins + siblings, ROOT, ("Photos",))] == [8], "only the RAW/ file"
+    # Wins directly in Photos/ and in Photos/RAW/: two branches, but only one
+    # subfolder name -- nothing varies, so Thumbs/ is still out of reach.
+    mixed = [_group(["Photos/x.jpg", "Exports/x.jpg"], status="confirmed")] + [
+        _group([f"Photos/RAW/y{k}.jpg", f"Exports/y{k}.jpg"], status="confirmed") for k in range(4)
+    ]
+    assert dc.trust_plan(mixed + [_group(["Exports/t.jpg", "Photos/Thumbs/t.jpg"])], ROOT, ("Photos",)) == []
     print("  ok  the plan only reaches branches the reviewer's wins went down")
+
+
+def test_two_winners_meeting_are_left_for_review() -> None:
+    """Originals/ and Phone/ have each beaten Exports/ every time. Where they
+    meet, nothing the reviewer decided says which wins, so neither trust
+    may decide it."""
+    groups = _won(dc.TRUST_MIN_WINS) + _won(dc.TRUST_MIN_WINS, "Phone", "Exports") + [
+        _group(["Originals/m.jpg", "Phone/m.jpg"]),
+        _group(["Originals/e.jpg", "Exports/e.jpg"]),
+        _group(["Phone/f.jpg", "Exports/f.jpg"]),
+    ]
+    n = 2 * dc.TRUST_MIN_WINS
+    assert dc.trust_plan(groups, ROOT, ("Originals",)) == [(n + 1, [0])]
+    assert dc.trust_plan(groups, ROOT, ("Phone",)) == [(n + 2, [0])]
+    print("  ok  a group between two winning folders is left for the reviewer")
 
 
 def test_evidence_is_what_was_applied() -> None:
@@ -506,6 +536,27 @@ def test_an_undone_group_is_not_trusted_again() -> None:
         print("  ok  a group undone by hand stays out of the next trust")
 
 
+def test_trust_only_runs_on_the_offer_it_showed() -> None:
+    """The button shows a count; the server recomputes the plan when the
+    request lands. If they no longer match, nothing moves."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            offer = _state(client)["trust"]
+            stale = {"folder": "Originals", "groups": offer["groups"] - 1, "files": offer["files"]}
+            r = client.post("/api/trust-folder", params={"token": TOKEN}, json=stale)
+            assert r.status_code == 400 and all(p.exists() for p in lib["plain"]), r.text
+            shown = {"folder": "Originals", "groups": offer["groups"], "files": offer["files"]}
+            r = client.post("/api/trust-folder", params={"token": TOKEN}, json=shown)
+            assert r.status_code == 200 and r.json()["confirmed"] == offer["groups"], r.text
+        print("  ok  a trust whose shown counts no longer match moves nothing")
+
+
 def test_failed_skip_keeps_the_group_the_trusts() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -582,6 +633,7 @@ def main() -> None:
         test_wins_from_one_subfolder_dont_vouch_for_its_parent,
         test_evidence_is_what_was_applied,
         test_wins_must_reach_the_branch_a_file_is_in,
+        test_two_winners_meeting_are_left_for_review,
         test_contest_cache_follows_the_group_list,
         test_trust_route_end_to_end,
         test_dry_run_moves_nothing,
@@ -589,6 +641,7 @@ def main() -> None:
         test_one_failure_does_not_stop_the_rest,
         test_decisions_carry_the_offer,
         test_failed_skip_keeps_the_group_the_trusts,
+        test_trust_only_runs_on_the_offer_it_showed,
         test_an_undone_group_is_not_trusted_again,
         test_half_moved_group_is_unapplied_first,
     ]

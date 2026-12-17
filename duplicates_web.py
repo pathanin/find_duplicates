@@ -49,6 +49,7 @@ from duplicates_core import (
     PREVIEW_MAX_SIDE,
     THUMBNAIL_FAILURE_COLOR,
     apply_pick,
+    Contest,
     build_groups,
     contest,
     humansize,
@@ -219,7 +220,7 @@ class Session:
     # /api/state's trust offer cost on a big library. The group is held to
     # check identity: an entry whose group is no longer at that index (a
     # rescan swapped the list) is rebuilt, never trusted.
-    contest_cache: list[tuple[Group, dict]] = field(default_factory=list)
+    contest_cache: list[tuple[Group, Contest]] = field(default_factory=list)
     # Groups the reviewer confirmed, skipped or undid by hand. An undo puts a
     # group back to pending looking untouched, and the trust must not take
     # it straight back: that was the reviewer saying no.
@@ -549,6 +550,11 @@ class KeepRequest(BaseModel):
 
 class TrustRequest(BaseModel):
     folder: str
+    # The counts the armed button showed. When given, the trust only goes
+    # ahead if the offer still matches them: the plan is recomputed when the
+    # request lands, and a pick or a streamed group in between can grow it.
+    groups: int | None = None
+    files: int | None = None
 
 
 def create_app(initial_params: ScanParams, token: str) -> FastAPI:
@@ -937,10 +943,13 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
         with session.lock:
             _require_not_scanning(session)
             _require_generation(session, gen)
-            if not any(o["folder"] == body.folder for o in _trust_offers(session)):
-                # 400, not 409: the frontend reads 409 as "a rescan replaced
-                # the groups" and reloads with that message.
+            offer = next((o for o in _trust_offers(session) if o["folder"] == body.folder), None)
+            # 400, not 409: the frontend reads 409 as "a rescan replaced the
+            # groups" and reloads with that message.
+            if offer is None:
                 raise HTTPException(400, f"{body.folder}/ hasn't won enough of your groups to trust it")
+            if (body.groups, body.files) != (None, None) and (body.groups, body.files) != (offer["groups"], offer["files"]):
+                raise HTTPException(400, "the offer changed since you clicked; check it and click again")
             p = session.params
             folder = tuple(body.folder.split("/"))
             confirmed = files_moved = bytes_moved = 0

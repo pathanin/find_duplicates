@@ -624,7 +624,7 @@ async function trustFolder() {
   clearTimeout(trustArmTimer);
   trustArmed = null;
   trustBusy = true;
-  const folder = state.trust.folder;
+  const { folder, groups, files } = state.trust;
   // Read before the wait: a pick that 409s on a rescan reloads the state,
   // and this folder was offered under the generation it was armed in.
   const gen = state.generation;
@@ -633,7 +633,7 @@ async function trustFolder() {
     await pickChain;  // a pick still in flight changes which groups are untouched
     const r = await api(`/api/trust-folder?g=${gen}`, {
       method: "POST",
-      body: JSON.stringify({ folder }),
+      body: JSON.stringify({ folder, groups, files }),
     });
     const dry = !!(state.params && state.params.dry_run);
     const files = `${r.files_moved} file${r.files_moved === 1 ? "" : "s"}`;
@@ -649,8 +649,9 @@ async function trustFolder() {
     if (e.status === 409) await handleStale();
     else {
       showToast(`Couldn't trust ${folder}/: ${e.message}`, true);
-      // A 400 means the tally moved under this tab (another tab undid a
-      // win): fetch the current offer rather than keep showing the old one.
+      // A 400 means the offer moved under this tab (another tab undid a
+      // win, or a pick or a new group changed the count): fetch the current
+      // one rather than keep showing the old.
       if (e.status === 400) await refreshState().catch(() => {});
     }
   } finally {
