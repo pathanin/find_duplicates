@@ -1130,15 +1130,11 @@ def contest(group: Group, scan_root: Path) -> Contest:
     files, with the files it holds. Empty if a file sits outside the root.
     The tally and the plan both read folders through this one function, so
     they can't come to disagree about which file is where."""
-    # String splits, not Path.relative_to: that was nearly all of this
-    # function's time, and it runs over every group per /api/state.
-    root = str(scan_root).rstrip(os.sep) + os.sep
-    rels = []
-    for p in group.paths:
-        text = str(p)
-        if not text.startswith(root):
-            return {}
-        rels.append(tuple(text[len(root):].split(os.sep)[:-1]))
+    # String splits (_rels), not Path.relative_to: that was nearly all of
+    # this function's time, and it runs over every group per /api/state.
+    rels = _rels(group, scan_root)
+    if rels is None:
+        return {}
     inside: Contest = {}
     for j, rel in enumerate(rels):
         for k in range(1, len(rel) + 1):
@@ -1207,38 +1203,99 @@ def folder_record(
     return _evidence(groups, scan_root, exclude, contests, applied)[0]
 
 
+def _rels(group: Group, scan_root: Path) -> list[tuple[str, ...]] | None:
+    root = str(scan_root).rstrip(os.sep) + os.sep
+    rels = []
+    for p in group.paths:
+        text = str(p)
+        if not text.startswith(root):
+            return None
+        rels.append(tuple(text[len(root):].split(os.sep)[:-1]))
+    return rels
+
+
+def _supported(
+    rels: list[tuple[str, ...]], folder: Folder, inside: Collection[int],
+    record: Mapping[Folder, list[int]], spread: Mapping[Folder, set[str | None]],
+) -> bool:
+    """Whether the reviewer's wins reach where this group's files inside
+    *folder* sit -- at least one of them, since that one alone beats the
+    files outside. Walking down from *folder* to the file, every level whose
+    wins all went down one branch (one subfolder, or only files directly in
+    it) has to be the branch this file takes, and no level may have lost.
+    Wins in Photos/2019/RAW/ and Photos/2020/RAW/ spread Photos/ over two
+    years, but at Photos/2019/ they all went to RAW/: a Photos/2019/Thumbs/
+    file is somewhere no decision of the reviewer's has been. A level with
+    no wins at all says nothing either way -- Originals/2030/ is as new as
+    any year after the ones reviewed. *rels* is _rels() of the group."""
+    for j in inside:
+        rel = rels[j]
+        for k in range(len(folder), len(rel) + 1):
+            node = rel[:k]
+            if k > len(folder) and record.get(node, (0, 0))[1]:
+                break
+            branches = spread.get(node)
+            here = rel[k] if k < len(rel) else None
+            if branches and len(branches) == 1 and here not in branches:
+                break
+        else:
+            return True
+    return False
+
+
+def _plan(
+    groups: list[Group], scan_root: Path, folders: Collection[Folder], contests: list[Contest],
+    record: Mapping[Folder, list[int]], spread: Mapping[Folder, set[str | None]],
+    hand_decided: Collection[int],
+):
+    """(group index, folder, files to keep) for every group trusting each
+    of *folders* would decide. See trust_plan."""
+    for i, g in enumerate(groups):
+        if i in hand_decided or not _undecided(g):
+            continue
+        rels = None
+        for folder, idx in contests[i].items():
+            if folder not in folders:
+                continue
+            if rels is None:
+                rels = _rels(g, scan_root)  # not None: contest() found folders
+            if _supported(rels, folder, idx, record, spread):
+                yield i, folder, sorted(idx)
+
+
 def trust_plan(
     groups: list[Group], scan_root: Path, folder: Folder,
-    contests: list[Contest] | None = None,
+    contests: list[Contest] | None = None, exclude: Collection[int] = (),
+    applied: Mapping[int, Collection[str]] | None = None, hand_decided: Collection[int] = (),
 ) -> list[tuple[int, list[int]]]:
-    """[(group index, files to keep)] for every undecided pending group with
-    files both in *folder* and outside it. The files to keep are all of
-    those inside, best-ranked first (groups are sorted best-first), so the
-    first is the pick and the rest are pins."""
+    """[(group index, files to keep)] for every pending group trusting
+    *folder* would decide: it has files both in *folder* and outside it,
+    the reviewer hasn't started on it (_undecided) or decided it by hand
+    before (*hand_decided*: a group they confirmed, skipped or undid --
+    undone, it looks untouched again, and an undo is a no), and their wins
+    reach where its files sit (_supported; *exclude* and *applied* as for
+    folder_record). The files to keep are all of those inside, best-ranked
+    first (groups are sorted best-first), so the first is the pick and the
+    rest are pins."""
     if contests is None:
         contests = _contests(groups, scan_root)
-    plan = []
-    for i, g in enumerate(groups):
-        idx = contests[i].get(folder)
-        if idx is not None and _undecided(g):
-            plan.append((i, sorted(idx)))
-    return plan
+    record, spread = _evidence(groups, scan_root, exclude, contests, applied)
+    return [(i, keep) for i, _, keep in _plan(groups, scan_root, {folder}, contests, record, spread, hand_decided)]
 
 
 def trust_offers(
     groups: list[Group], scan_root: Path, exclude: Collection[int] = (),
     min_wins: int = TRUST_MIN_WINS, contests: list[Contest] | None = None,
-    applied: Mapping[int, Collection[str]] | None = None,
+    applied: Mapping[int, Collection[str]] | None = None, hand_decided: Collection[int] = (),
 ) -> list[dict]:
     """Folders that won at least *min_wins* of the reviewer's groups and
-    lost none, and would decide at least one pending group.
+    lost none, and would decide at least one pending group (trust_plan).
 
     A folder also needs its wins spread over two or more of its subfolders,
     or to include files sitting directly in it. Otherwise every win of
-    Photos/RAW/ is a win of Photos/ too, and trusting Photos/ would decide
-    Photos/Thumbnails/ groups no decision of the reviewer's ever touched --
-    Photos/RAW/ itself is the folder that earned it. Most groups
-    decided first, then most wins, then the deeper folder. Each:
+    Photos/RAW/ is a win of Photos/ too, and Photos/ would be offered for
+    no more than Photos/RAW/ itself earned. Most groups decided first, then
+    most wins, then the deeper folder. Each:
     {"folder": "a/b", "wins", "groups", "files", "bytes", "overrides"} --
     files and bytes are what the plan would move, and overrides counts the
     groups whose suggested pick is outside the folder, so the reviewer sees
@@ -1249,7 +1306,7 @@ def trust_offers(
     one plan pass per folder took ~0.9 s on 20,000 groups, a year/month
     tree qualifying 26 of them. *contests* (one contest() per group) lets
     the caller cache the part that depends only on each group's paths.
-    Without it: ~180 ms on those 20,000 groups; with it, ~25."""
+    Without it: ~230 ms on those 20,000 groups; with it, ~55."""
     if contests is None:
         contests = _contests(groups, scan_root)
     record, spread = _evidence(groups, scan_root, exclude, contests, applied)
@@ -1260,17 +1317,13 @@ def trust_offers(
     if not wins:
         return []
     tally: dict[Folder, list[int]] = {}  # folder -> [groups, files, bytes, overrides]
-    for i, g in enumerate(groups):
-        if not _undecided(g):
-            continue
-        for folder, idx in contests[i].items():
-            if folder not in wins:
-                continue
-            t = tally.setdefault(folder, [0, 0, 0, 0])
-            t[0] += 1
-            t[1] += len(g.paths) - len(idx)
-            t[2] += sum(int(r["file_size"]) for k, r in enumerate(g.results) if k not in idx)
-            t[3] += g.suggested_idx not in idx
+    for i, folder, keep in _plan(groups, scan_root, wins, contests, record, spread, hand_decided):
+        g = groups[i]
+        t = tally.setdefault(folder, [0, 0, 0, 0])
+        t[0] += 1
+        t[1] += len(g.paths) - len(keep)
+        t[2] += sum(int(r["file_size"]) for k, r in enumerate(g.results) if k not in keep)
+        t[3] += g.suggested_idx not in keep
     ranked = sorted(tally, key=lambda f: (-tally[f][0], -wins[f], -len(f), "/".join(f)))
     return [
         {"folder": "/".join(f), "wins": wins[f], "groups": tally[f][0], "files": tally[f][1],

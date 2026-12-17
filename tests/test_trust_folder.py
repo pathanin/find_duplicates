@@ -147,6 +147,28 @@ def test_wins_from_one_subfolder_dont_vouch_for_its_parent() -> None:
     print("  ok  a parent folder needs wins from more than one of its subfolders")
 
 
+def test_wins_must_reach_the_branch_a_file_is_in() -> None:
+    """Wins in Photos/2019/RAW/ and Photos/2020/RAW/ spread Photos/ over two
+    years -- but at each year they all went to RAW/. A Photos/2019/Thumbs/
+    file is somewhere no decision reached, so trusting Photos/ must not
+    keep it over the Exports file the score preferred."""
+    wins = [
+        _group([f"Photos/{y}/RAW/x{k}.jpg", f"Exports/{y}/x{k}.jpg"], status="confirmed")
+        for y in (2019, 2020) for k in range(3)
+    ]
+    thumbs = [_group([f"Exports/2019/t{k}.jpg", f"Photos/2019/Thumbs/t{k}.jpg"]) for k in range(4)]
+    assert dc.trust_offers(wins + thumbs, ROOT) == [], "nothing the reviewer decided reaches Thumbs/"
+    assert dc.trust_plan(wins + thumbs, ROOT, ("Photos",)) == []
+    raw = [_group([f"Photos/2019/RAW/r{k}.jpg", f"Exports/2019/r{k}.jpg"]) for k in range(2)]
+    fresh = [_group(["Photos/2031/RAW/n.jpg", "Exports/2031/n.jpg"])]  # a year never reviewed
+    plan = dc.trust_plan(wins + thumbs + raw + fresh, ROOT, ("Photos",))
+    assert [i for i, _ in plan] == [10, 11, 12], plan
+    # A subfolder that has lost is never trusted through.
+    lost = [_group(["Photos/2019/RAW/l.jpg", "Exports/2019/l.jpg"], pick=1, status="confirmed")]
+    assert dc.trust_plan(wins + lost + raw, ROOT, ("Photos",)) == []
+    print("  ok  the plan only reaches branches the reviewer's wins went down")
+
+
 def test_evidence_is_what_was_applied() -> None:
     """A confirmed group's pick follows the stage the moment the reviewer
     flips to look at another file, before any reconfirm. Read off the
@@ -452,6 +474,38 @@ def test_decisions_carry_the_offer() -> None:
         print("  ok  pick/confirm/undo responses carry the offer, and a staged pick doesn't erase a loss")
 
 
+def test_an_undone_group_is_not_trusted_again() -> None:
+    """Undo puts a trusted group back to pending looking untouched -- pick on
+    the suggestion, no pins. That was the reviewer saying no; the next trust
+    must leave it for them."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            # Held back from the first trust by a pin, so that a second one
+            # has something to decide and gets past the offer check.
+            held = ix[f"won{dc.TRUST_MIN_WINS}"]
+            client.post(f"/api/group/{held}/keep", params={"token": TOKEN}, json={"idx": 1, "keep": True})
+            assert _trust(client, "Originals").json()["confirmed"] == 4
+            i = ix["plain"]
+            r = client.post(f"/api/group/{i}/undo", params={"token": TOKEN})
+            g = app.state.session.groups[i]
+            assert g.status == "pending" and g.current_pick == g.suggested_idx and g.also_keep == []
+            assert r.json()["trust"] is None, r.json()["trust"]
+            assert _trust(client, "Originals").status_code == 400
+            client.post(f"/api/group/{held}/keep", params={"token": TOKEN}, json={"idx": 1, "keep": False})
+            offer = _state(client)["trust"]
+            assert offer is not None and offer["groups"] == 1, offer
+            r = _trust(client, "Originals")
+            assert r.status_code == 200 and r.json()["confirmed"] == 1, r.text
+            assert g.status == "pending" and all(p.exists() for p in lib["plain"]), "the undone group must stay"
+        print("  ok  a group undone by hand stays out of the next trust")
+
+
 def test_failed_skip_keeps_the_group_the_trusts() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -527,6 +581,7 @@ def main() -> None:
         test_plan_leaves_started_and_ambiguous_groups,
         test_wins_from_one_subfolder_dont_vouch_for_its_parent,
         test_evidence_is_what_was_applied,
+        test_wins_must_reach_the_branch_a_file_is_in,
         test_contest_cache_follows_the_group_list,
         test_trust_route_end_to_end,
         test_dry_run_moves_nothing,
@@ -534,6 +589,7 @@ def main() -> None:
         test_one_failure_does_not_stop_the_rest,
         test_decisions_carry_the_offer,
         test_failed_skip_keeps_the_group_the_trusts,
+        test_an_undone_group_is_not_trusted_again,
         test_half_moved_group_is_unapplied_first,
     ]
     for test in tests:

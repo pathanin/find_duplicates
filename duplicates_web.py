@@ -220,6 +220,10 @@ class Session:
     # check identity: an entry whose group is no longer at that index (a
     # rescan swapped the list) is rebuilt, never trusted.
     contest_cache: list[tuple[Group, dict]] = field(default_factory=list)
+    # Groups the reviewer confirmed, skipped or undid by hand. An undo puts a
+    # group back to pending looking untouched, and the trust must not take
+    # it straight back: that was the reviewer saying no.
+    hand_decided: set[int] = field(default_factory=set)
 
 
 def _trust_offers(session: Session) -> list[dict]:
@@ -235,10 +239,15 @@ def _trust_offers(session: Session) -> list[dict]:
             cache.append((g, contest(g, root)))
         elif cache[i][0] is not g:
             cache[i] = (g, contest(g, root))
-    applied = {m["group"]: {m["kept"], *m.get("also_kept", [])} for m in session.manifest}
     return trust_offers(
-        groups, root, session.bulk_confirmed, contests=[c for _, c in cache], applied=applied,
+        groups, root, session.bulk_confirmed, contests=[c for _, c in cache],
+        applied=_applied(session), hand_decided=session.hand_decided,
     )
+
+
+def _applied(session: Session) -> dict[int, set[str]]:
+    """Per group, the paths its manifest entry kept -- what's on disk."""
+    return {m["group"]: {m["kept"], *m.get("also_kept", [])} for m in session.manifest}
 
 
 def _decided(session: Session, i: int, g: Group, **extra) -> JSONResponse:
@@ -345,6 +354,7 @@ def _launch_scan(
                 session.groups = groups
                 session.manifest = []
                 session.bulk_confirmed = set()
+                session.hand_decided = set()
                 # The scan root may have changed with the groups.
                 session.contest_cache = []
                 session.image_cache = {}
@@ -812,6 +822,7 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             # Only once it went through: confirmed by hand, it's the
             # reviewer's own decision now, not the trust's.
             session.bulk_confirmed.discard(i)
+            session.hand_decided.add(i)
             return _decided(session, i, g)
 
     @app.post("/api/group/{i}/skip")
@@ -841,6 +852,7 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             # After the unapply: one that raised leaves the group confirmed,
             # and still the trust's.
             session.bulk_confirmed.discard(i)
+            session.hand_decided.add(i)
             return _decided(session, i, g, restored=before - on_disk_moved())
 
     @app.post("/api/group/{i}/undo")
@@ -867,6 +879,7 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             after = len(entry["moved"]) if entry and not entry["dry_run"] else 0
             g.status = "pending"
             session.bulk_confirmed.discard(i)
+            session.hand_decided.add(i)
             return _decided(session, i, g, restored=before - after)
 
     @app.post("/api/confirm-identical")
@@ -934,7 +947,11 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             failures = []
             # A plain recompute rather than the cache: this runs once per
             # click, and what it moves must come from the paths as they are.
-            for i, keep in trust_plan(session.groups, p.directory, folder):
+            plan = trust_plan(
+                session.groups, p.directory, folder, exclude=session.bulk_confirmed,
+                applied=_applied(session), hand_decided=session.hand_decided,
+            )
+            for i, keep in plan:
                 g = session.groups[i]
                 j = keep[0]
                 # Pinned before the move, so apply_group skips them.
