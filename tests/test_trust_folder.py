@@ -1,0 +1,550 @@
+"""Trusting a folder: keep its files in the rest of the pending groups.
+
+On a recursive scan one folder often holds the originals and another the
+exports or backups. Once the reviewer has kept only what was in one folder
+every time it was up against another, the queue offers to keep that
+folder's files in every remaining pending group -- hundreds of real file
+moves from one click, so the rules for when it's offered and what it
+touches are locked here:
+
+  - trusting keeps *every* file a group has inside the folder (pick plus
+    pins) and moves only the ones outside: two files of one folder grouped
+    together are often a false positive, never the folder's to drop;
+  - evidence is the kept set: all of it inside is a win, none of it a
+    loss, both neither. Only the reviewer's own decisions count: not an
+    all-identical group (its pick is the filename tie-break), and not a
+    group the trust itself confirmed, or a folder would vouch for itself;
+  - a folder is any directory below the root and holds everything beneath
+    it, so Originals/ beats Exports/ across Originals/2019 vs Exports/2019;
+  - a single loss disqualifies it, and it needs TRUST_MIN_WINS wins;
+  - the plan leaves a group alone that the reviewer has decided or started
+    on (a pin, a pick moved off the suggestion), or has no file there;
+  - POST /api/trust-folder carries confirm-identical's guards (stale ?g=,
+    mid-rescan), refuses a folder that doesn't currently qualify, moves
+    nothing under dry run, and one group's failure doesn't stop the rest;
+  - a group a failed /confirm left half-moved is unapplied before the trust
+    re-applies it, or the files that first attempt moved drop out of the
+    manifest (and the re-move of a file already gone raises).
+
+Run: python3 tests/test_trust_folder.py
+"""
+
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest import mock
+
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import duplicates_core as dc
+import duplicates_web as web
+
+TOKEN = "test-token-not-a-secret"
+ROOT = Path("/library")
+
+
+# --- core rules, on hand-built groups ------------------------------------------
+
+def _group(rels: list[str], pick: int = 0, status: str = "pending", **kw) -> dc.Group:
+    return dc.Group(
+        paths=[ROOT / r for r in rels], results=[{"file_size": 10} for _ in rels], thumbnails=None,
+        suggested_idx=kw.pop("suggested", 0), current_pick=pick, is_close_call=False,
+        status=status, **kw,
+    )
+
+
+def _won(n: int, inside: str = "Originals", outside: str = "Exports") -> list[dc.Group]:
+    return [_group([f"{inside}/a{i}.jpg", f"{outside}/a{i}.jpg"], status="confirmed") for i in range(n)]
+
+
+def test_record_counts_only_contested_reviewed_groups() -> None:
+    groups = _won(3) + [
+        # Lost: the file outside Originals was kept.
+        _group(["Originals/b.jpg", "Exports/b.jpg"], pick=1, status="confirmed"),
+        # Kept in both folders: neither won.
+        _group(["Originals/c.jpg", "Exports/c.jpg"], status="confirmed", also_keep=[1]),
+        # Each of these says nothing about Originals:
+        _group(["Originals/d.jpg", "Exports/d.jpg"], status="confirmed", all_identical=True),
+        _group(["Originals/e.jpg", "Exports/e.jpg"], status="pending"),
+        _group(["Originals/f.jpg", "Originals/f copy.jpg"], status="confirmed"),
+        _group(["Originals/g.jpg", "Originals/x/g.jpg", "Exports/g.jpg"], status="confirmed"),
+        # Two in Originals/ but the Exports file kept: both moved, a loss.
+        _group(["Originals/h.jpg", "Originals/x/h.jpg", "Exports/h.jpg"], pick=2, status="confirmed"),
+        # Both Originals files kept (a false positive), Exports moved: a win.
+        _group(["Originals/k.jpg", "Originals/k2.jpg", "Exports/k.jpg"], also_keep=[1], status="confirmed"),
+    ]
+    record = dc.folder_record(groups, ROOT)
+    # Wins: the three, g (kept one of its two, Exports moved) and k.
+    assert record[("Originals",)] == [5, 2], record
+    assert record[("Exports",)] == [2, 5], record
+    # Originals/x lost g (its file moved) and h.
+    assert record[("Originals", "x")] == [0, 2], record
+    assert dc.folder_record(groups, ROOT, exclude={0, 1})[("Originals",)] == [3, 2]
+    print("  ok  the tally scores each confirmed, non-identical group's kept set against every folder")
+
+
+def test_folder_holds_its_subfolders() -> None:
+    groups = [
+        _group([f"Originals/{y}/p{y}.jpg", f"Exports/{y}/p{y}.jpg"], status="confirmed")
+        for y in range(2015, 2015 + dc.TRUST_MIN_WINS)
+    ] + [_group(["Originals/2030/new.jpg", "Exports/2030/new.jpg"])]
+    offers = dc.trust_offers(groups, ROOT)
+    assert offers and offers[0]["folder"] == "Originals", offers
+    assert offers[0]["wins"] == dc.TRUST_MIN_WINS and offers[0]["groups"] == 1, offers
+    # No year folder has more than one win, so the parent is the only offer.
+    assert [o["folder"] for o in offers] == ["Originals"], offers
+    print("  ok  Originals/ wins across year subfolders it shares with Exports/")
+
+
+def test_offer_needs_enough_wins_and_no_loss() -> None:
+    pending = [_group(["Originals/z.jpg", "Exports/z.jpg"])]
+    few = _won(dc.TRUST_MIN_WINS - 1) + pending
+    assert dc.trust_offers(few, ROOT) == [], "one win short must not offer"
+    enough = _won(dc.TRUST_MIN_WINS) + pending
+    assert [o["folder"] for o in dc.trust_offers(enough, ROOT)] == ["Originals"]
+    lost = enough + [_group(["Originals/l.jpg", "Exports/l.jpg"], pick=1, status="confirmed")]
+    assert dc.trust_offers(lost, ROOT) == [], "a single loss must disqualify the folder"
+    lost_two = enough + [
+        _group(["Originals/m.jpg", "Originals/y/m.jpg", "Exports/m.jpg"], pick=2, status="confirmed"),
+    ]
+    assert dc.trust_offers(lost_two, ROOT) == [], "keeping the other folder's file over two of its own is a loss"
+    nothing_left = _won(dc.TRUST_MIN_WINS + 3)
+    assert dc.trust_offers(nothing_left, ROOT) == [], "no pending group to decide: no offer"
+    print("  ok  offered at TRUST_MIN_WINS wins, never after a loss or with nothing to decide")
+
+
+def test_plan_leaves_started_and_ambiguous_groups() -> None:
+    groups = _won(dc.TRUST_MIN_WINS) + [
+        _group(["Exports/p.jpg", "Originals/p.jpg"]),                       # 5: decided, keeps idx 1
+        _group(["Originals/q.jpg", "Exports/q.jpg"], also_keep=[1]),        # 6: pinned
+        _group(["Originals/r.jpg", "Exports/r.jpg"], pick=1),               # 7: pick moved
+        _group(["Originals/s.jpg", "Originals/s 2.jpg", "Exports/s.jpg"]),  # 8: keeps both inside
+        _group(["Exports/t.jpg", "Backup/t.jpg"]),                          # 9: none inside
+        _group(["Originals/u.jpg", "Exports/u.jpg"], status="skipped"),     # 10: not pending
+        _group(["Originals/v.jpg", "Exports/v.jpg", "Backup/v.jpg"]),       # 11: decided, idx 0
+    ]
+    assert dc.trust_plan(groups, ROOT, ("Originals",)) == [(5, [1]), (8, [0, 1]), (11, [0])]
+    offer = dc.trust_offers(groups, ROOT)[0]
+    assert (offer["groups"], offer["files"], offer["bytes"]) == (3, 1 + 1 + 2, 40), offer
+    assert offer["overrides"] == 1, "group 5's suggested pick is outside Originals"
+    print("  ok  the plan keeps everything inside, and skips pinned, re-picked, none-inside and decided groups")
+
+
+def test_wins_from_one_subfolder_dont_vouch_for_its_parent() -> None:
+    """Every win of Photos/RAW/ is also a win of Photos/. Offering Photos/
+    on those alone would let it decide Photos/Thumbnails/ groups that no
+    decision of the reviewer's ever touched."""
+    raw = _won(dc.TRUST_MIN_WINS, "Photos/RAW", "Exports")
+    pending = [_group(["Photos/RAW/p.jpg", "Exports/p.jpg"]), _group(["Photos/Thumbnails/t.jpg", "Master/t.jpg"])]
+    offers = dc.trust_offers(raw + pending, ROOT)
+    assert [o["folder"] for o in offers] == ["Photos/RAW"], offers
+    spread = raw[:3] + _won(2, "Photos/JPG", "Exports") + pending
+    assert "Photos" in [o["folder"] for o in dc.trust_offers(spread, ROOT)], "wins over two subfolders qualify"
+    print("  ok  a parent folder needs wins from more than one of its subfolders")
+
+
+def test_evidence_is_what_was_applied() -> None:
+    """A confirmed group's pick follows the stage the moment the reviewer
+    flips to look at another file, before any reconfirm. Read off the
+    group, a glance at the Originals file in a group decided for Exports
+    would erase the loss."""
+    groups = _won(dc.TRUST_MIN_WINS) + [
+        _group(["Originals/l.jpg", "Exports/l.jpg"], pick=1, status="confirmed"),
+        _group(["Originals/p.jpg", "Exports/p.jpg"]),
+    ]
+    applied = {i: {str(g.paths[g.current_pick])} for i, g in enumerate(groups) if g.status == "confirmed"}
+    groups[dc.TRUST_MIN_WINS].current_pick = 0  # flipped to look, not reconfirmed
+    assert dc.trust_offers(groups, ROOT) != [], "the staged pick alone would erase the loss"
+    assert dc.trust_offers(groups, ROOT, applied=applied) == [], "what's on disk keeps it a loss"
+    print("  ok  the tally reads what the manifest applied, not a pick staged since")
+
+
+def test_contest_cache_follows_the_group_list() -> None:
+    """The session caches each group's folders by index. A rescan swaps the
+    whole list, and a cache trusted by index alone would describe the old
+    groups: an offer counting files that aren't in the new ones."""
+    session = web.Session(web.ScanParams(ROOT, 10, True, ROOT / "_duplicates", False))
+    session.groups = _won(dc.TRUST_MIN_WINS) + [_group(["Originals/p.jpg", "Exports/p.jpg"])]
+    assert web._trust_offers(session)[0]["folder"] == "Originals"
+    # Same length, same statuses, different folders.
+    session.groups = _won(dc.TRUST_MIN_WINS, "Camera", "Chat") + [_group(["Camera/p.jpg", "Chat/p.jpg"])]
+    assert [o["folder"] for o in web._trust_offers(session)] == ["Camera"], "a swapped list must not reuse old entries"
+    session.groups = session.groups[:2]
+    assert web._trust_offers(session) == [] and len(session.contest_cache) == 2
+    print("  ok  the session's folder cache is rebuilt for a group no longer at its index")
+
+
+# --- HTTP layer, on a real recursive tree ----------------------------------------
+
+def _photo(path: Path, seed: int, size: tuple[int, int]) -> Path:
+    rng = np.random.default_rng(seed)
+    base = rng.integers(0, 255, size=(150, 200, 3), dtype=np.uint8)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), cv2.resize(base, size, interpolation=cv2.INTER_CUBIC), [cv2.IMWRITE_JPEG_QUALITY, 90])
+    return path
+
+
+BIG, SMALL = (1600, 1200), (800, 600)
+
+
+def _library(root: Path) -> dict[str, list[Path]]:
+    """Six groups for the reviewer to win, then the ones trust decides or
+    leaves. Seed per group, so no two groups' photos hash alike."""
+    lib: dict[str, list[Path]] = {}
+    for k in range(dc.TRUST_MIN_WINS + 1):
+        lib[f"won{k}"] = [_photo(root / f"Originals/{2010 + k}/w{k}.jpg", 100 + k, BIG),
+                          _photo(root / f"Exports/{2010 + k}/w{k}.jpg", 100 + k, SMALL)]
+    lib["plain"] = [_photo(root / "Originals/2020/p.jpg", 200, BIG), _photo(root / "Exports/2020/p.jpg", 200, SMALL)]
+    # Originals holds the smaller file here: trusting it overrides the score.
+    lib["against"] = [_photo(root / "Originals/2021/a.jpg", 201, SMALL), _photo(root / "Exports/2021/a.jpg", 201, BIG)]
+    lib["three"] = [_photo(root / "Originals/2022/t.jpg", 202, BIG), _photo(root / "Exports/2022/t.jpg", 202, SMALL),
+                    _photo(root / "Backup/t.jpg", 202, (400, 300))]
+    lib["two_inside"] = [_photo(root / "Originals/2023/d.jpg", 203, BIG), _photo(root / "Originals/2024/d.jpg", 203, SMALL),
+                         _photo(root / "Exports/2023/d.jpg", 203, (400, 300))]
+    lib["none_inside"] = [_photo(root / "Exports/2025/n.jpg", 204, BIG), _photo(root / "Backup/n.jpg", 204, SMALL)]
+    return lib
+
+
+def _client(root: Path, recursive: bool = True, dry_run: bool = False):
+    params = web.ScanParams(
+        directory=root, threshold=dc.DEFAULT_HASH_THRESHOLD, recursive=recursive,
+        dest_dir=root / "_duplicates", dry_run=dry_run,
+    )
+    app = web.create_app(params, TOKEN)
+    return TestClient(app), app
+
+
+def _wait_ready(client: TestClient) -> dict:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        data = client.get("/api/state", params={"token": TOKEN}).json()
+        if data["status"] not in ("scanning", "idle"):
+            return data
+        time.sleep(0.05)
+    raise AssertionError("scan did not finish")
+
+
+def _index(app, lib: dict[str, list[Path]]) -> dict[str, int]:
+    """Group index of each library entry, checking the scan grouped it whole."""
+    out = {}
+    for i, g in enumerate(app.state.session.groups):
+        for name, paths in lib.items():
+            if set(g.paths) == set(paths):
+                out[name] = i
+    assert set(out) == set(lib), f"fixture didn't group as built: {sorted(set(lib) - set(out))}"
+    return out
+
+
+def _confirm_keeping(client, app, i: int, path: Path) -> None:
+    j = app.state.session.groups[i].paths.index(path)
+    assert client.post(f"/api/group/{i}/pick", params={"token": TOKEN}, json={"idx": j}).status_code == 200
+    r = client.post(f"/api/group/{i}/confirm", params={"token": TOKEN})
+    assert r.status_code == 200 and r.json()["status"] == "confirmed", r.text
+
+
+def _trust(client, folder: str, gen=None):
+    params = {"token": TOKEN} if gen is None else {"token": TOKEN, "g": gen}
+    return client.post("/api/trust-folder", params=params, json={"folder": folder})
+
+
+def test_trust_route_end_to_end() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            gen = _wait_ready(client)["generation"]
+            ix = _index(app, lib)
+            session = app.state.session
+            for k in range(dc.TRUST_MIN_WINS - 1):
+                _confirm_keeping(client, app, ix[f"won{k}"], lib[f"won{k}"][0])
+            assert _state(client)["trust"] is None, "one win short: nothing offered yet"
+            assert _trust(client, "Originals").status_code == 400, "a folder not on offer must be refused"
+            _confirm_keeping(client, app, ix[f"won{dc.TRUST_MIN_WINS - 1}"], lib[f"won{dc.TRUST_MIN_WINS - 1}"][0])
+
+            offer = _state(client)["trust"]
+            assert offer is not None and offer["folder"] == "Originals", offer
+            assert offer["wins"] == dc.TRUST_MIN_WINS, offer
+            # Decides: the last won* group, plain, against, three, two_inside. Not none_inside.
+            assert offer["groups"] == 5 and offer["files"] == 1 + 1 + 1 + 2 + 1, offer
+            assert offer["overrides"] == 1, offer
+
+            # A group the reviewer started on stays theirs.
+            last = ix[f"won{dc.TRUST_MIN_WINS}"]
+            client.post(f"/api/group/{last}/keep", params={"token": TOKEN}, json={"idx": 1, "keep": True})
+            assert _state(client)["trust"]["groups"] == 4
+
+            assert _trust(client, "Originals", gen=gen - 1).status_code == 409, "a stale view must not decide anything"
+            session.status = "scanning"
+            try:
+                assert _trust(client, "Originals").status_code == 409, "nothing may move mid-rescan"
+            finally:
+                session.status = "ready"
+            assert lib["plain"][1].exists(), "a refused request must not have moved anything"
+
+            r = _trust(client, "Originals", gen=gen)
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert (body["confirmed"], body["files_moved"], body["failed"]) == (4, 5, 0), body
+            for name in ("plain", "against", "three"):
+                kept, *moved = lib[name]
+                assert kept.exists() and not any(p.exists() for p in moved), name
+                assert session.groups[ix[name]].status == "confirmed", name
+            # Two Originals files grouped together: both stay, only Exports moves.
+            o1, o2, ex = lib["two_inside"]
+            assert o1.exists() and o2.exists() and not ex.exists()
+            g2 = session.groups[ix["two_inside"]]
+            assert g2.status == "confirmed" and {g2.paths[k] for k in g2.kept_indices()} == {o1, o2}
+            entry = next(m for m in session.manifest if m["group"] == ix["two_inside"])
+            assert len(entry["also_kept"]) == 1 and [m["from"] for m in entry["moved"]] == [str(ex)], entry
+            assert all(p.exists() for p in lib["none_inside"]) and session.groups[ix["none_inside"]].status == "pending"
+            assert all(p.exists() for p in lib[f"won{dc.TRUST_MIN_WINS}"]), "the pinned group must be untouched"
+            assert session.bulk_confirmed == {ix["plain"], ix["against"], ix["three"], ix["two_inside"]}
+
+            # The trusted groups don't count as wins: excluded, the tally is
+            # what the reviewer decided alone.
+            record = dc.folder_record(session.groups, root, session.bulk_confirmed)
+            assert record[("Originals",)] == [dc.TRUST_MIN_WINS, 0], record
+            # Through the route: take back one real win and free the pinned
+            # group to be decided. 4 reviewed wins must not qualify -- counted
+            # with the 3 trusted groups they'd be 7.
+            client.post(f"/api/group/{ix['won0']}/skip", params={"token": TOKEN})
+            client.post(f"/api/group/{last}/keep", params={"token": TOKEN}, json={"idx": 1, "keep": False})
+            assert _state(client)["trust"] is None, "trusted groups must not vouch for their own folder"
+            client.post(f"/api/group/{ix['won0']}/skip", params={"token": TOKEN})  # back to pending
+            _confirm_keeping(client, app, ix["won0"], lib["won0"][0])
+            assert _state(client)["trust"]["groups"] == 1
+
+            # Undo works like any confirm, and makes the group the reviewer's again.
+            r = client.post(f"/api/group/{ix['three']}/undo", params={"token": TOKEN})
+            assert r.status_code == 200 and r.json()["restored"] == 2 and all(p.exists() for p in lib["three"])
+            assert ix["three"] not in session.bulk_confirmed
+        print("  ok  /api/trust-folder offers at the threshold, decides the plan, leaves the rest, undoes")
+
+
+def _state(client) -> dict:
+    return client.get("/api/state", params={"token": TOKEN}).json()
+
+
+def _win_all(client, app, lib, ix) -> None:
+    for k in range(dc.TRUST_MIN_WINS):
+        _confirm_keeping(client, app, ix[f"won{k}"], lib[f"won{k}"][0])
+
+
+def test_dry_run_moves_nothing() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root, dry_run=True)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            r = _trust(client, "Originals")
+            assert r.status_code == 200 and r.json()["confirmed"] == 5, r.text
+            assert all(p.exists() for paths in lib.values() for p in paths), "dry run must move nothing"
+            assert not (root / "_duplicates" / dc.MOVE_LOG_NAME).exists()
+        print("  ok  under dry run trust confirms the groups and moves no file")
+
+
+def test_not_offered_without_recursive() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        client, app = _client(root, recursive=False)
+        with client:
+            data = _wait_ready(client)
+            assert data["groups"] == [] and data["trust"] is None
+            # A record that would qualify on a recursive scan.
+            session = app.state.session
+            session.groups = [
+                dc.Group(paths=[root / f"Originals/a{i}.jpg", root / f"Exports/a{i}.jpg"],
+                         results=[{"file_size": 1}] * 2, thumbnails=None, suggested_idx=0,
+                         current_pick=0, is_close_call=False, status="confirmed")
+                for i in range(dc.TRUST_MIN_WINS)
+            ]
+            session.groups.append(dc.Group(
+                paths=[root / "Originals/c.jpg", root / "Exports/c.jpg"], results=[{"file_size": 1}] * 2,
+                thumbnails=None, suggested_idx=0, current_pick=0, is_close_call=False,
+            ))
+            assert _state(client)["trust"] is None
+            assert _trust(client, "Originals").status_code == 400
+        print("  ok  a top-level scan never offers a folder")
+
+
+def test_one_failure_does_not_stop_the_rest() -> None:
+    """A group that fails is left as it was before the trust touched it --
+    pick back on the suggestion, no pins -- or it would read as one the
+    reviewer started on, and a retry once the disk has room would pass it
+    over. Fails in shutil.move, under apply_group, so the pick and pins it
+    set on the way in are really there to put back."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            session = app.state.session
+            # against: the trust moves the pick off the suggestion.
+            # two_inside: the trust pins a second file.
+            bad_paths = {str(lib["against"][1]), str(lib["two_inside"][2])}
+            real_move = dc.shutil.move
+
+            def flaky(src, dst):
+                if str(src) in bad_paths:
+                    raise OSError("disk full")
+                return real_move(src, dst)
+
+            with mock.patch.object(dc.shutil, "move", flaky):
+                r = _trust(client, "Originals")
+            body = r.json()
+            assert r.status_code == 200 and body["confirmed"] == 3 and body["failed"] == 2, body
+            bad = {ix["against"], ix["two_inside"]}
+            assert {f["group"] for f in body["failures"]} == bad
+            for i in bad:
+                g = session.groups[i]
+                assert g.status == "pending" and i not in session.bulk_confirmed
+                assert g.current_pick == g.suggested_idx and g.also_keep == [], (g.current_pick, g.also_keep)
+            assert all(p.exists() for p in lib["against"] + lib["two_inside"])
+            assert not lib["plain"][1].exists(), "the groups after a failure must still apply"
+
+            r = _trust(client, "Originals")
+            assert r.status_code == 200 and r.json()["confirmed"] == 2, "the retry must pick both up"
+            assert not lib["against"][1].exists() and not lib["two_inside"][2].exists()
+            assert lib["two_inside"][0].exists() and lib["two_inside"][1].exists()
+        print("  ok  a failed group is put back as it was, the rest apply, and a retry decides it")
+
+
+def test_decisions_carry_the_offer() -> None:
+    """The page learns the offer from each decision's response -- it never
+    reloads the state after a confirm, so without this the button didn't
+    appear until a reload."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            for k in range(dc.TRUST_MIN_WINS - 1):
+                _confirm_keeping(client, app, ix[f"won{k}"], lib[f"won{k}"][0])
+            last = ix[f"won{dc.TRUST_MIN_WINS - 1}"]
+            r = client.post(f"/api/group/{last}/confirm", params={"token": TOKEN})
+            assert r.json()["trust"]["folder"] == "Originals", r.json().get("trust")
+
+            # A loss, through the routes: keep the Exports file in won5.
+            lost = ix[f"won{dc.TRUST_MIN_WINS}"]
+            exports = app.state.session.groups[lost].paths.index(lib[f"won{dc.TRUST_MIN_WINS}"][1])
+            client.post(f"/api/group/{lost}/pick", params={"token": TOKEN}, json={"idx": exports})
+            r = client.post(f"/api/group/{lost}/confirm", params={"token": TOKEN})
+            assert r.json()["trust"] is None, "a loss must withdraw the offer"
+            # Flipping the stage back to look at the Originals file stages a
+            # pick on the confirmed group; nothing on disk changed.
+            r = client.post(f"/api/group/{lost}/pick", params={"token": TOKEN}, json={"idx": 1 - exports})
+            assert r.json()["needs_reapply"] is True and r.json()["trust"] is None, r.json()["trust"]
+            r = client.post(f"/api/group/{lost}/undo", params={"token": TOKEN})
+            assert r.json()["trust"]["folder"] == "Originals", "undoing the loss brings it back"
+        print("  ok  pick/confirm/undo responses carry the offer, and a staged pick doesn't erase a loss")
+
+
+def test_failed_skip_keeps_the_group_the_trusts() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            assert _trust(client, "Originals").status_code == 200
+            session = app.state.session
+            i = ix["plain"]
+            assert i in session.bulk_confirmed
+
+            def broken(*a, **kw):
+                raise OSError("destination unreachable")
+
+            with mock.patch.object(web, "unapply", broken):
+                try:
+                    client.post(f"/api/group/{i}/skip", params={"token": TOKEN})
+                except OSError:
+                    pass
+            assert session.groups[i].status == "confirmed"
+            assert i in session.bulk_confirmed, "a skip that failed must not turn the trust's group into a win"
+        print("  ok  a skip that fails leaves the group counted as the trust's")
+
+
+def test_half_moved_group_is_unapplied_first() -> None:
+    """A /confirm that failed partway leaves the group pending with a
+    manifest entry for the files it did move. apply_pick drops that entry
+    unread, so without an unapply first the trust would lose the record of
+    them -- and in fact raise, re-moving a file that's already gone."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            i = ix["three"]
+            real_move = dc.shutil.move
+            calls = []
+
+            def fail_second(src, dst):
+                calls.append(src)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+                return real_move(src, dst)
+
+            with mock.patch.object(dc.shutil, "move", fail_second):
+                assert client.post(f"/api/group/{i}/confirm", params={"token": TOKEN}).status_code == 500
+            session = app.state.session
+            assert session.groups[i].status == "pending"
+            assert len(next(m for m in session.manifest if m["group"] == i)["moved"]) == 1
+
+            r = _trust(client, "Originals")
+            assert r.status_code == 200 and r.json()["failed"] == 0, r.text
+            kept, *moved = lib["three"]
+            assert kept.exists() and not any(p.exists() for p in moved)
+            entries = [m for m in session.manifest if m["group"] == i]
+            assert len(entries) == 1 and len(entries[0]["moved"]) == 2, entries
+            r = client.post(f"/api/group/{i}/undo", params={"token": TOKEN})
+            assert all(p.exists() for p in lib["three"]), "every file must still be on record to come back"
+        print("  ok  a half-moved group is unapplied before trust re-applies it, so undo restores all of it")
+
+
+def main() -> None:
+    tests = [
+        test_record_counts_only_contested_reviewed_groups,
+        test_folder_holds_its_subfolders,
+        test_offer_needs_enough_wins_and_no_loss,
+        test_plan_leaves_started_and_ambiguous_groups,
+        test_wins_from_one_subfolder_dont_vouch_for_its_parent,
+        test_evidence_is_what_was_applied,
+        test_contest_cache_follows_the_group_list,
+        test_trust_route_end_to_end,
+        test_dry_run_moves_nothing,
+        test_not_offered_without_recursive,
+        test_one_failure_does_not_stop_the_rest,
+        test_decisions_carry_the_offer,
+        test_failed_skip_keeps_the_group_the_trusts,
+        test_half_moved_group_is_unapplied_first,
+    ]
+    for test in tests:
+        print(f"{test.__name__}:")
+        test()
+    print("all trust-folder tests passed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except AssertionError as e:
+        print(f"FAIL: {e}", file=sys.stderr)
+        sys.exit(1)

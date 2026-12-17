@@ -23,6 +23,7 @@ const state = {
   generation: 0,
   params: null,
   scan: null,       // {images, unreadable} for the scan behind `groups`
+  trust: null,      // the folder the queue offers to trust, or null (see renderTrustFolder)
   groups: [],       // summaries: {index, status, file_count, current_pick, also_keep, suggested_idx, is_close_call, name, reclaim, identical}
   activeIndex: -1,
   detail: null,     // {index, status, current_pick, also_keep, suggested_idx, is_close_call, paths, dimensions, sizes, size_labels, scores, metrics}
@@ -166,6 +167,7 @@ async function refreshState() {
   state.generation = data.generation;
   state.params = data.params;
   state.scan = data.scan;
+  state.trust = data.trust || null;
   state.groups = data.groups;
   renderQueue();
   renderScope();
@@ -494,6 +496,7 @@ function renderScanTally() {
     ? `Still scanning — ${p && p.total > 0 ? `${fmtInt(p.done)} / ${fmtInt(p.total)}` : "…"}`
     : (total ? `${confirmed} kept · ${skipped} skipped · ${humanSize(toFree)} left to free` : "");
   renderBulkIdentical();
+  renderTrustFolder();
 }
 
 // Groups of nothing but byte-identical copies: keeping any one loses
@@ -560,6 +563,99 @@ async function keepOneOfEachIdentical() {
   } finally {
     bulkBusy = false;
     renderBulkIdentical();
+  }
+}
+
+// Trusting a folder: once the reviewer has kept only what was in one folder
+// every time it was up against another (TRUST_MIN_WINS reviewed groups, none
+// lost -- the server keeps the tally), one button keeps all of that
+// folder's files in the rest of the pending groups. Same two-click arming as Keep one of
+// each. The server decides which groups and refuses a folder that no longer
+// qualifies, so all this side shows is its offer, state.trust. Every group
+// route returns the current offer with its group, and applyGroupPatch takes
+// it, so the button follows each decision without a reload.
+//
+// Armed means armed for one offer, not for whatever the button shows next:
+// a streaming scan can swap in another folder or a bigger count between the
+// two clicks, and the second click would then move files nobody saw named.
+let trustArmed = null;  // trustKey() of the armed offer
+let trustArmTimer = null;
+let trustBusy = false;
+
+function trustKey(t) {
+  return t ? [t.folder, t.groups, t.files, t.bytes, t.overrides].join("\0") : null;
+}
+
+function renderTrustFolder() {
+  const btn = $("btn-trust");
+  const t = state.trust;
+  if (trustArmed && trustArmed !== trustKey(t)) {
+    trustArmed = null;
+    clearTimeout(trustArmTimer);
+  }
+  if (!t || decisionsLocked()) {
+    btn.hidden = true;
+    trustArmed = null;
+    return;
+  }
+  const dry = !!(state.params && state.params.dry_run);
+  const where = `${t.folder}/`;
+  btn.hidden = false;
+  btn.disabled = trustBusy;
+  btn.classList.toggle("is-armed", !!trustArmed);
+  const against = t.overrides ? ` — overrides the suggested pick in ${groupWord(t.overrides)}` : "";
+  btn.textContent = trustArmed
+    ? `Click again to trust ${where} and ${dry ? "mark" : "move"} ${t.files} file${t.files === 1 ? "" : "s"} (${humanSize(t.bytes)})${against}${dry ? " — dry run" : ""}`
+    : `Trust ${where}: keep its files in ${groupWord(t.groups)}`;
+  btn.title = `In all ${t.wins} groups where you chose between ${where} and another folder, you kept only what was in ${where}. `
+    + `This keeps everything in ${where} in the ${groupWord(t.groups)} still pending with a file there, and moves the files outside it. `
+    + "Groups you've already decided or started on stay as you left them.";
+}
+
+async function trustFolder() {
+  if (trustBusy || decisionsLocked() || !state.trust) return;
+  if (trustArmed !== trustKey(state.trust)) {
+    trustArmed = trustKey(state.trust);
+    clearTimeout(trustArmTimer);
+    trustArmTimer = setTimeout(() => { trustArmed = null; renderTrustFolder(); }, 5000);
+    renderTrustFolder();
+    return;
+  }
+  clearTimeout(trustArmTimer);
+  trustArmed = null;
+  trustBusy = true;
+  const folder = state.trust.folder;
+  // Read before the wait: a pick that 409s on a rescan reloads the state,
+  // and this folder was offered under the generation it was armed in.
+  const gen = state.generation;
+  renderTrustFolder();
+  try {
+    await pickChain;  // a pick still in flight changes which groups are untouched
+    const r = await api(`/api/trust-folder?g=${gen}`, {
+      method: "POST",
+      body: JSON.stringify({ folder }),
+    });
+    const dry = !!(state.params && state.params.dry_run);
+    const files = `${r.files_moved} file${r.files_moved === 1 ? "" : "s"}`;
+    showReceipt(dry
+      ? `Dry run: trusting ${folder}/ would keep its files in ${groupWord(r.confirmed)} and move ${files}. Nothing was moved.`
+      : `Trusted ${folder}/: kept its files in ${groupWord(r.confirmed)}, ${files} (${humanSize(r.bytes_moved)}) moved.`, -1);
+    if (r.failed) showToast(`${groupWord(r.failed)} couldn't be applied and stayed pending: ${r.failures[0].error}`, true);
+    await refreshState();
+    const open = state.activeIndex >= 0 && state.groups[state.activeIndex];
+    if (!open || open.status !== "pending") await loadFirstPending();
+    else await loadGroup(state.activeIndex);
+  } catch (e) {
+    if (e.status === 409) await handleStale();
+    else {
+      showToast(`Couldn't trust ${folder}/: ${e.message}`, true);
+      // A 400 means the tally moved under this tab (another tab undid a
+      // win): fetch the current offer rather than keep showing the old one.
+      if (e.status === 400) await refreshState().catch(() => {});
+    }
+  } finally {
+    trustBusy = false;
+    renderTrustFolder();
   }
 }
 
@@ -1404,6 +1500,8 @@ function applyGroupPatch(i, data, keepLocalPick = false) {
     ...localSummary({ ...data, current_pick: pick, also_keep: alsoKeep }),
   };
   if (i === state.activeIndex) state.detail = { ...data, current_pick: pick, also_keep: alsoKeep };
+  // A decision can move the trust tally; GET /api/group carries no offer.
+  if ("trust" in data) state.trust = data.trust || null;
   renderQueue();
   renderNotices();
   if (i === state.activeIndex) renderPickChange();
@@ -1970,7 +2068,7 @@ function helpContent(info) {
 
   frag.appendChild(h("h3", "Reading the stage"));
   frag.appendChild(h("p", "One file fills the stage at a time and every file in the group is laid out in exactly the same frame, so moving between them changes the pixels and nothing else — the sharper file is the one that stops looking soft. With one file kept, the file on the stage is the file you're keeping. If a group caught a different photo alongside real duplicates, press + Keep too under it (or Shift and its number, or K for the file on the stage). While more than one file is kept, the tabs and arrows only change what's on the stage, and the Keep bars alone decide what stays. A group of two to four shows them side by side instead, with the kept ones outlined in blue — unless a group of three or four holds a really huge photo (over 50 megapixels) or the window is too narrow to give each its own usable pane."));
-  frag.appendChild(h("p", "A file tagged Same file as 1 (or another number) is byte for byte the same as that one, so there is nothing to compare: keep whichever you like. A group made only of such copies says Identical files above the table, and Keep one of each, under the queue count, confirms every such group at once, keeping the file shown in each and leaving groups with any real difference for you. A close call is measured between the top file and the best file that actually differs from it."));
+  frag.appendChild(h("p", "A file tagged Same file as 1 (or another number) is byte for byte the same as that one, so there is nothing to compare: keep whichever you like. A group made only of such copies says Identical files above the table, and Keep one of each, under the queue count, confirms every such group at once, keeping the file shown in each and leaving groups with any real difference for you. On a scan of subfolders, once you've kept only what was in one folder every time it was up against another (five groups or more), Trust that folder appears there too: in every pending group with a file there it keeps all of that folder's files and moves only the files outside it. Groups you've decided or started on stay as you left them. A close call is measured between the top file and the best file that actually differs from it."));
   frag.appendChild(h("p", "Click the stage (or press Z) to inspect at 1:1; a click zooms in on the exact spot under the pointer. On a very large photo, 1:1 shows only a sliver: drag the zoom slider at the bottom-right of the stage to inspect at a lower level instead, and every later group opens at that level. The − and = keys step it. At that zoom the largest file in the group is shown at its true pixels and the others are scaled to match the same part of the scene, so an export upscaled from a smaller original gives itself away. Scroll the wheel (or pinch) to zoom in and out around the pointer. Drag or hold shift with the arrow keys to pan; the spot you're inspecting stays put as you move between files, and side-by-side panes pan together."));
   frag.appendChild(h("p", "n/a in the table means that measurement has no value for that file — either it's an optional measurement that isn't available here, or it failed on that one image. A measurement missing for any file is dropped from the whole group's score and the remaining weights are rescaled, so the group is still scored, just on fewer inputs."));
 
@@ -2210,6 +2308,7 @@ function attachHandlers() {
   $("help-scrim").addEventListener("click", closeSheet);
   $("btn-quit").addEventListener("click", quitNow);
   $("btn-identical").addEventListener("click", keepOneOfEachIdentical);
+  $("btn-trust").addEventListener("click", trustFolder);
   $("ledger-toggle").addEventListener("click", () => setLedgerOpen(!state.ledgerOpen));
 
   $("scan-panel").addEventListener("submit", async (e) => {
