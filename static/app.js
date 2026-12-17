@@ -571,6 +571,7 @@ async function keepOneOfEachIdentical() {
 const BULK_STOPPED = {
   rescan: "A rescan started, so the rest were left as they were.",
   evidence: "A decision made meanwhile means this folder no longer qualifies, so the rest were left for you.",
+  shutdown: "find-duplicates is stopping, so the rest were left as they were.",
 };
 
 // After a bulk confirm went through: what's on screen is stale, but the files

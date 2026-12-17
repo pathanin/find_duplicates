@@ -751,6 +751,105 @@ def test_a_trust_stops_when_its_evidence_goes() -> None:
         print("  ok  a trust stops when a decision meanwhile takes its record away, or the groups are swapped")
 
 
+def test_a_trust_replans_when_a_decision_lands_mid_batch() -> None:
+    """The folder can stay offered while a hand decision takes single groups
+    out of its plan: here Phone/ wins its first group mid-batch, and the
+    planned Originals/-vs-Phone/ group is now one nothing decided between.
+    The batch must leave it, not move the Phone/ file."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        lib["meet"] = [_photo(root / "Originals/2026/q.jpg", 600, BIG), _photo(root / "Phone/q.jpg", 600, SMALL)]
+        lib["phone"] = [_photo(root / "Phone/z.jpg", 601, BIG), _photo(root / "Downloads/z.jpg", 601, SMALL)]
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            session = app.state.session
+            plan = [i for i, _ in dc.trust_plan(session.groups, root, ("Originals",))]
+            meet = ix["meet"]
+            assert meet in plan and plan[0] != meet, "fixture: the meeting group comes after the first"
+            real = web.apply_pick
+            calls = []
+
+            def phone_wins_meanwhile(group, i, *a, **kw):
+                calls.append(i)
+                out = real(group, i, *a, **kw)
+                if len(calls) == 1:
+                    # A hand confirm from another tab: Phone/ beats Downloads/.
+                    z = ix["phone"]
+                    gz = session.groups[z]
+                    web.apply_pick(gz, z, gz.paths.index(lib["phone"][0]), session.params.dest_dir,
+                                   False, session.manifest, recursive=True, scan_root=root)
+                    session.hand_decided.add(z)
+                    session.evidence_rev += 1
+                return out
+
+            with mock.patch.object(web, "apply_pick", phone_wins_meanwhile):
+                r = _trust(client, "Originals")
+            assert r.status_code == 200 and r.json()["stopped"] is None, r.json()
+            assert session.groups[meet].status == "pending" and all(p.exists() for p in lib["meet"])
+            assert meet not in calls[1:], calls
+        print("  ok  a batch replans when a decision lands mid-way")
+
+
+def test_a_batch_whose_rest_was_taken_by_hand_just_ends() -> None:
+    """The reviewer confirms every group left in the plan by hand while the
+    batch runs. The folder's record is as good as ever; there's just nothing
+    left -- the batch ends quietly, it doesn't report that the folder no
+    longer qualifies."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            session = app.state.session
+            plan = dc.trust_plan(session.groups, root, ("Originals",))
+            real = web.apply_pick
+            calls = []
+
+            def rest_by_hand(group, i, *a, **kw):
+                calls.append(i)
+                out = real(group, i, *a, **kw)
+                if len(calls) == 1:
+                    for k, keep in plan[1:]:
+                        gk = session.groups[k]
+                        real(gk, k, keep[0], session.params.dest_dir, False, session.manifest,
+                             recursive=True, scan_root=root)
+                        session.hand_decided.add(k)
+                        session.evidence_rev += 1
+                return out
+
+            with mock.patch.object(web, "apply_pick", rest_by_hand):
+                r = _trust(client, "Originals")
+            assert r.json()["stopped"] is None and r.json()["confirmed"] == 1, r.json()
+        print("  ok  a batch whose rest was taken by hand ends without a false stop")
+
+
+def test_a_batch_stops_on_shutdown() -> None:
+    groups = [_group([f"A/{k}.jpg", f"B/{k}.jpg"]) for k in range(3)]
+    session = web.Session(web.ScanParams(ROOT, 10, True, ROOT / "_duplicates", False))
+    session.groups, session.status = groups, "ready"
+    done = []
+
+    def fake_apply(group, i, keep_idx, dest, dry, manifest, **kw):
+        manifest.append({"group": i, "kept": "", "also_kept": [], "moved": [], "dry_run": True})
+        done.append(i)
+        web.shutting_down.set()  # Ctrl-C, while this group moved
+
+    try:
+        with mock.patch.object(web, "apply_pick", fake_apply), mock.patch.object(web, "unapply_fully", lambda m, i: None):
+            r = web._apply_bulk(session, [(k, [0]) for k in range(3)], session.generation, lambda i, g: True, True)
+    finally:
+        web.shutting_down.clear()
+    assert r["stopped"] == "shutdown" and done == [0], (r, done)
+    print("  ok  a batch stops when the server is shutting down")
+
+
 def test_one_bulk_action_at_a_time() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -855,7 +954,7 @@ def test_the_batch_baseline_is_read_with_the_plan() -> None:
     with mock.patch.object(web, "apply_pick", fake_apply), mock.patch.object(web, "unapply_fully", lambda m, i: None):
         r = web._apply_bulk(
             session, [(k, [0]) for k in range(3)], session.generation, lambda i, g: True, True,
-            lambda: asked.append(1) or False, rev_at_plan,
+            lambda: asked.append(1) or None, rev_at_plan,
         )
     assert asked and r["stopped"] == "evidence" and r["confirmed"] == 0, r
     print("  ok  the batch's evidence baseline is the one read with its plan")
@@ -1027,6 +1126,9 @@ def main() -> None:
         test_the_fingerprint_is_the_plan_not_its_counts,
         test_a_trust_stops_when_its_evidence_goes,
         test_one_bulk_action_at_a_time,
+        test_a_trust_replans_when_a_decision_lands_mid_batch,
+        test_a_batch_stops_on_shutdown,
+        test_a_batch_whose_rest_was_taken_by_hand_just_ends,
         test_an_unrestorable_move_keeps_its_record,
         test_a_trust_lets_other_requests_in_between_groups,
         test_the_batch_hands_the_lock_over_between_groups,

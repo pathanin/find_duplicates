@@ -271,7 +271,7 @@ BULK_YIELD_SECONDS = 0.001
 
 def _apply_bulk(
     session: Session, plan: list[tuple[int, list[int] | None]], generation: int,
-    still_wanted, mark_bulk: bool, still_valid=None, evidence_rev: int | None = None,
+    still_wanted, mark_bulk: bool, replan=None, evidence_rev: int | None = None,
 ) -> dict:
     """Confirm each (group, files to keep) in *plan* -- None keeps the
     group's own pick and pins. Each group is checked again under the lock
@@ -287,26 +287,38 @@ def _apply_bulk(
     record for that retry's unapply. One group's failure doesn't stop the
     rest.
 
-    *still_valid()*, if given, is asked whenever session.evidence_rev has
-    moved from *evidence_rev* (read by the caller under the same lock hold
-    as its plan -- read here, on the worker thread, it would miss a
-    decision landing in between) or from when it last asked: a hand decision between
-    two groups (another tab undoing a win) can take away the very record
-    the batch runs on, and then it stops. "stopped" says why: "rescan",
-    "evidence", or None for a batch that ran to the end."""
+    *replan()*, if given, is asked whenever session.evidence_rev has moved
+    from *evidence_rev* (read by the caller under the same lock hold as its
+    plan -- read here, on the worker thread, it would miss a decision
+    landing in between) or from when it last asked. A hand decision between
+    two groups can take away the record the batch runs on (replan() returns
+    None: stop), or just some groups of it -- a folder outside that has now
+    won too, a subfolder that has now lost -- and replan() returns the plan
+    as it stands, {group: files to keep}: a group no longer in it, or no
+    longer keeping the same files, is left alone. "stopped" says why:
+    "rescan", "evidence", "shutdown", or None for a batch that ran to the
+    end."""
     totals = {"confirmed": 0, "files_moved": 0, "bytes_moved": 0}
     failures: list[dict] = []
     seen_rev = session.evidence_rev if evidence_rev is None else evidence_rev
     stopped = None
+    current: dict[int, list[int]] | None = None  # replan()'s latest, once asked
 
     def one(i: int, keep: list[int] | None) -> str | None:
-        nonlocal seen_rev
+        nonlocal seen_rev, current
+        if shutting_down.is_set():
+            # Ctrl-C or Quit: uvicorn waits for this request, and the rest
+            # of a long batch would hold the exit back.
+            return "shutdown"
         if session.generation != generation or (session.status == "scanning" and not session.streaming):
             return "rescan"
-        if still_valid is not None and session.evidence_rev != seen_rev:
+        if replan is not None and session.evidence_rev != seen_rev:
             seen_rev = session.evidence_rev
-            if not still_valid():
+            current = replan()
+            if current is None:
                 return "evidence"
+        if current is not None and current.get(i) != keep:
+            return None
         g = session.groups[i]
         if not still_wanted(i, g):
             return None
@@ -1079,14 +1091,22 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             generation = session.generation
             evidence_rev = session.evidence_rev
 
-        def still_trusted() -> bool:
-            # Under the lock (_apply_bulk asks between groups).
-            return any(o["folder"] == body.folder for o in _trust_offers(session))
+        def replan() -> dict[int, list[int]] | None:
+            # Under the lock (_apply_bulk asks between groups). None once the
+            # folder no longer qualifies; else the plan as it stands -- {}
+            # when the reviewer has simply taken the rest of it by hand.
+            now = trust_plan(
+                session.groups, p.directory, folder, exclude=session.bulk_confirmed,
+                applied=_applied(session), hand_decided=session.hand_decided,
+            )
+            if now and not any(o["folder"] == body.folder for o in _trust_offers(session)):
+                return None
+            return dict(now)
 
         try:
             result = await asyncio.to_thread(
                 _apply_bulk, session, plan, generation,
-                lambda i, g: i not in session.hand_decided and undecided(g), True, still_trusted,
+                lambda i, g: i not in session.hand_decided and undecided(g), True, replan,
                 evidence_rev,
             )
         finally:
