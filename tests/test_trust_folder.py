@@ -811,6 +811,56 @@ def test_an_unrestorable_move_keeps_its_record() -> None:
         print("  ok  a move that can't be put back keeps its record, and the group is left alone")
 
 
+def test_a_move_with_nothing_left_to_restore_doesnt_block() -> None:
+    """The guard is for a file still in _duplicates/ that can't go home.
+    One deleted from _duplicates/ (emptied in Finder mid-review) or already
+    put back by hand has nothing left to protect: the group must still be
+    confirmable, not fail on every retry."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            session = app.state.session
+            for name, gone in (("plain", "deleted"), ("against", "put back")):
+                i = ix[name]
+                assert client.post(f"/api/group/{i}/confirm", params={"token": TOKEN}).status_code == 200
+                (m,) = next(e for e in session.manifest if e["group"] == i)["moved"]
+                if gone == "deleted":
+                    Path(m["to"]).unlink()
+                else:
+                    shutil.move(m["to"], m["from"])
+                g = session.groups[i]
+                client.post(f"/api/group/{i}/pick", params={"token": TOKEN}, json={"idx": 1 - g.current_pick})
+                r = client.post(f"/api/group/{i}/confirm", params={"token": TOKEN})
+                assert r.status_code == 200 and r.json()["status"] == "confirmed", (gone, r.text)
+        print("  ok  a move whose file left _duplicates/ doesn't block the group")
+
+
+def test_the_batch_baseline_is_read_with_the_plan() -> None:
+    """A decision landing after the route checked the plan but before the
+    worker thread starts must still be seen as a change."""
+    groups = [_group([f"A/{k}.jpg", f"B/{k}.jpg"]) for k in range(3)]
+    session = web.Session(web.ScanParams(ROOT, 10, True, ROOT / "_duplicates", False))
+    session.groups, session.status = groups, "ready"
+    rev_at_plan = session.evidence_rev
+    session.evidence_rev += 1  # the undo from another tab, in the gap
+    asked = []
+
+    def fake_apply(group, i, keep_idx, dest, dry, manifest, **kw):
+        manifest.append({"group": i, "kept": "", "also_kept": [], "moved": [], "dry_run": True})
+
+    with mock.patch.object(web, "apply_pick", fake_apply), mock.patch.object(web, "unapply_fully", lambda m, i: None):
+        r = web._apply_bulk(
+            session, [(k, [0]) for k in range(3)], session.generation, lambda i, g: True, True,
+            lambda: asked.append(1) or False, rev_at_plan,
+        )
+    assert asked and r["stopped"] == "evidence" and r["confirmed"] == 0, r
+    print("  ok  the batch's evidence baseline is the one read with its plan")
+
+
 def test_keep_one_of_each_unapplies_a_half_moved_group() -> None:
     """The same guard, through the shared batch: a hand confirm that failed
     partway on a group of identical copies left a record of what it moved,
@@ -981,6 +1031,8 @@ def main() -> None:
         test_a_trust_lets_other_requests_in_between_groups,
         test_the_batch_hands_the_lock_over_between_groups,
         test_keep_one_of_each_unapplies_a_half_moved_group,
+        test_a_move_with_nothing_left_to_restore_doesnt_block,
+        test_the_batch_baseline_is_read_with_the_plan,
         test_a_failed_hand_confirm_stays_the_reviewers,
         test_an_undone_group_is_not_trusted_again,
         test_half_moved_group_is_unapplied_first,

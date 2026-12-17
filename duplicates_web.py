@@ -271,7 +271,7 @@ BULK_YIELD_SECONDS = 0.001
 
 def _apply_bulk(
     session: Session, plan: list[tuple[int, list[int] | None]], generation: int,
-    still_wanted, mark_bulk: bool, still_valid=None,
+    still_wanted, mark_bulk: bool, still_valid=None, evidence_rev: int | None = None,
 ) -> dict:
     """Confirm each (group, files to keep) in *plan* -- None keeps the
     group's own pick and pins. Each group is checked again under the lock
@@ -288,13 +288,15 @@ def _apply_bulk(
     rest.
 
     *still_valid()*, if given, is asked whenever session.evidence_rev has
-    moved since the batch started or last asked: a hand decision between
+    moved from *evidence_rev* (read by the caller under the same lock hold
+    as its plan -- read here, on the worker thread, it would miss a
+    decision landing in between) or from when it last asked: a hand decision between
     two groups (another tab undoing a win) can take away the very record
     the batch runs on, and then it stops. "stopped" says why: "rescan",
     "evidence", or None for a batch that ran to the end."""
     totals = {"confirmed": 0, "files_moved": 0, "bytes_moved": 0}
     failures: list[dict] = []
-    seen_rev = session.evidence_rev
+    seen_rev = session.evidence_rev if evidence_rev is None else evidence_rev
     stopped = None
 
     def one(i: int, keep: list[int] | None) -> str | None:
@@ -354,12 +356,18 @@ def _claim_bulk(session: Session) -> None:
 
 
 def unapply_fully(manifest: list[dict], group_index: int) -> None:
-    """unapply, then refuse to go on if any of the group's moves are still on
-    record: one whose original path is now taken by another file isn't put
-    back, and the apply_pick that follows would drop that record unread --
-    leaving a file in _duplicates/ nothing can undo."""
+    """unapply, then refuse to go on if a move it couldn't put back still has
+    its file sitting in _duplicates/: its original path is now taken by
+    another file, and the apply_pick that follows would drop that record
+    unread -- leaving a file nothing can undo. A move whose file is gone
+    from _duplicates/ (deleted there, or put back by hand) has nothing left
+    to protect, and its record is let go as before."""
     unapply(manifest, group_index)
-    if any(m["group"] == group_index and m["moved"] and not m["dry_run"] for m in manifest):
+    stuck = (
+        m for entry in manifest if entry["group"] == group_index and not entry["dry_run"]
+        for m in entry["moved"]
+    )
+    if any(Path(m["to"]).exists() for m in stuck):
         raise RuntimeError(
             "files an earlier attempt moved couldn't all be put back (something now sits at their "
             "original path), so this group was left as it is"
@@ -1069,6 +1077,7 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
                 raise HTTPException(400, "the offer changed since you clicked; check it and click again")
             _claim_bulk(session)
             generation = session.generation
+            evidence_rev = session.evidence_rev
 
         def still_trusted() -> bool:
             # Under the lock (_apply_bulk asks between groups).
@@ -1078,6 +1087,7 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             result = await asyncio.to_thread(
                 _apply_bulk, session, plan, generation,
                 lambda i, g: i not in session.hand_decided and undecided(g), True, still_trusted,
+                evidence_rev,
             )
         finally:
             session.bulk_running = False
