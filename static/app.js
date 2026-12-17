@@ -524,7 +524,8 @@ function renderBulkIdentical() {
   const size = humanSize(groups.reduce((sum, g) => sum + (g.reclaim || 0), 0));
   const dry = !!(state.params && state.params.dry_run);
   btn.hidden = false;
-  btn.disabled = bulkBusy;
+  // One bulk action at a time (the server refuses a second too).
+  btn.disabled = bulkBusy || trustBusy;
   btn.classList.toggle("is-armed", bulkArmed);
   btn.textContent = bulkArmed
     ? `Click again to ${dry ? "mark" : "move"} ${files} cop${files === 1 ? "y" : "ies"} (${size})${dry ? " — dry run" : ""}`
@@ -533,7 +534,7 @@ function renderBulkIdentical() {
 }
 
 async function keepOneOfEachIdentical() {
-  if (bulkBusy || decisionsLocked()) return;
+  if (bulkBusy || trustBusy || decisionsLocked()) return;
   if (!bulkArmed) {
     bulkArmed = true;
     clearTimeout(bulkArmTimer);
@@ -545,6 +546,7 @@ async function keepOneOfEachIdentical() {
   bulkArmed = false;
   bulkBusy = true;
   renderBulkIdentical();
+  renderTrustFolder();
   try {
     await pickChain;  // a pick still in flight changes what a group keeps
     const r = await api(`/api/confirm-identical?g=${state.generation}`, { method: "POST" });
@@ -553,16 +555,35 @@ async function keepOneOfEachIdentical() {
       ? `Dry run: ${groupWord(r.confirmed)} of identical files would keep one each and move ${r.files_moved} cop${r.files_moved === 1 ? "y" : "ies"}. Nothing was moved.`
       : `${groupWord(r.confirmed)} of identical files: kept one each, ${r.files_moved} cop${r.files_moved === 1 ? "y" : "ies"} (${humanSize(r.bytes_moved)}) moved.`, -1);
     if (r.failed) showToast(`${groupWord(r.failed)} couldn't be applied and stayed pending: ${r.failures[0].error}`, true);
-    await refreshState();
-    const open = state.activeIndex >= 0 && state.groups[state.activeIndex];
-    if (!open || open.status !== "pending") await loadFirstPending();
-    else await loadGroup(state.activeIndex);
+    if (r.stopped) showToast(BULK_STOPPED[r.stopped], true);
+    await reloadAfterBulk();
   } catch (e) {
     if (e.status === 409) await handleStale();
     else showToast(`Couldn't keep the identical groups: ${e.message}`, true);
   } finally {
     bulkBusy = false;
     renderBulkIdentical();
+    renderTrustFolder();
+  }
+}
+
+// Why a bulk confirm stopped before the end (_apply_bulk's "stopped").
+const BULK_STOPPED = {
+  rescan: "A rescan started, so the rest were left as they were.",
+  evidence: "A decision made meanwhile means this folder no longer qualifies, so the rest were left for you.",
+};
+
+// After a bulk confirm went through: what's on screen is stale, but the files
+// have moved, so a failure to fetch the new state is its own message -- never
+// the "Couldn't keep / Couldn't trust" one, which would say nothing happened.
+async function reloadAfterBulk() {
+  try {
+    await refreshState();
+    const open = state.activeIndex >= 0 && state.groups[state.activeIndex];
+    if (!open || open.status !== "pending") await loadFirstPending();
+    else await loadGroup(state.activeIndex);
+  } catch (e) {
+    showToast(`Done, but the page couldn't load the new state: ${e.message}. Reload to see it.`, true);
   }
 }
 
@@ -583,7 +604,7 @@ let trustArmTimer = null;
 let trustBusy = false;
 
 function trustKey(t) {
-  return t ? [t.folder, t.groups, t.files, t.bytes, t.overrides].join("\0") : null;
+  return t ? [t.folder, t.plan, t.groups, t.files, t.bytes, t.overrides].join("\0") : null;
 }
 
 function renderTrustFolder() {
@@ -601,7 +622,7 @@ function renderTrustFolder() {
   const dry = !!(state.params && state.params.dry_run);
   const where = `${t.folder}/`;
   btn.hidden = false;
-  btn.disabled = trustBusy;
+  btn.disabled = trustBusy || bulkBusy;
   btn.classList.toggle("is-armed", !!trustArmed);
   const against = t.overrides ? ` — overrides the suggested pick in ${groupWord(t.overrides)}` : "";
   btn.textContent = trustArmed
@@ -613,7 +634,7 @@ function renderTrustFolder() {
 }
 
 async function trustFolder() {
-  if (trustBusy || decisionsLocked() || !state.trust) return;
+  if (trustBusy || bulkBusy || decisionsLocked() || !state.trust) return;
   if (trustArmed !== trustKey(state.trust)) {
     trustArmed = trustKey(state.trust);
     clearTimeout(trustArmTimer);
@@ -624,7 +645,8 @@ async function trustFolder() {
   clearTimeout(trustArmTimer);
   trustArmed = null;
   trustBusy = true;
-  const { folder, groups, files } = state.trust;
+  renderBulkIdentical();
+  const { folder, plan } = state.trust;
   // Read before the wait: a pick that 409s on a rescan reloads the state,
   // and this folder was offered under the generation it was armed in.
   const gen = state.generation;
@@ -633,7 +655,7 @@ async function trustFolder() {
     await pickChain;  // a pick still in flight changes which groups are untouched
     const r = await api(`/api/trust-folder?g=${gen}`, {
       method: "POST",
-      body: JSON.stringify({ folder, groups, files }),
+      body: JSON.stringify({ folder, plan }),
     });
     const dry = !!(state.params && state.params.dry_run);
     const moved = `${r.files_moved} file${r.files_moved === 1 ? "" : "s"}`;
@@ -641,10 +663,8 @@ async function trustFolder() {
       ? `Dry run: trusting ${folder}/ would keep its files in ${groupWord(r.confirmed)} and move ${moved}. Nothing was moved.`
       : `Trusted ${folder}/: kept its files in ${groupWord(r.confirmed)}, ${moved} (${humanSize(r.bytes_moved)}) moved.`, -1);
     if (r.failed) showToast(`${groupWord(r.failed)} couldn't be applied and stayed pending: ${r.failures[0].error}`, true);
-    await refreshState();
-    const open = state.activeIndex >= 0 && state.groups[state.activeIndex];
-    if (!open || open.status !== "pending") await loadFirstPending();
-    else await loadGroup(state.activeIndex);
+    if (r.stopped) showToast(BULK_STOPPED[r.stopped], true);
+    await reloadAfterBulk();
   } catch (e) {
     if (e.status === 409) await handleStale();
     else {
@@ -657,6 +677,7 @@ async function trustFolder() {
   } finally {
     trustBusy = false;
     renderTrustFolder();
+    renderBulkIdentical();
   }
 }
 

@@ -54,9 +54,11 @@ from duplicates_core import (
     contest,
     humansize,
     pick_needs_reapply,
+    plan_fingerprint,
     trust_offers,
     trust_plan,
     unapply,
+    undecided,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -225,6 +227,13 @@ class Session:
     # group back to pending looking untouched, and the trust must not take
     # it straight back: that was the reviewer saying no.
     hand_decided: set[int] = field(default_factory=set)
+    # Bumped by every hand decision that can move the trust tally (confirm,
+    # skip, undo). A trust batch releases the lock between groups, so it
+    # checks this and, if it moved, whether its folder still qualifies.
+    evidence_rev: int = 0
+    # One bulk action at a time: two would interleave group by group, and
+    # Keep one of each could move the files in a folder being trusted.
+    bulk_running: bool = False
 
 
 def _trust_offers(session: Session) -> list[dict]:
@@ -249,6 +258,112 @@ def _trust_offers(session: Session) -> list[dict]:
 def _applied(session: Session) -> dict[int, set[str]]:
     """Per group, the paths its manifest entry kept -- what's on disk."""
     return {m["group"]: {m["kept"], *m.get("also_kept", [])} for m in session.manifest}
+
+
+# A bulk confirm moves files for hundreds of groups. It runs on a worker
+# thread and takes the session lock one group at a time, so the page's other
+# requests -- every one of which takes the lock on the event loop -- wait for
+# one group's move, not the whole batch. The pause after each group is what
+# lets them in: threading.Lock isn't fair, and a thread that releases and
+# re-takes it at once starves every waiter until it's done.
+BULK_YIELD_SECONDS = 0.001
+
+
+def _apply_bulk(
+    session: Session, plan: list[tuple[int, list[int] | None]], generation: int,
+    still_wanted, mark_bulk: bool, still_valid=None,
+) -> dict:
+    """Confirm each (group, files to keep) in *plan* -- None keeps the
+    group's own pick and pins. Each group is checked again under the lock
+    (*still_wanted(i, g)*): between two groups the reviewer may have
+    decided or started on one by hand, and that one is theirs now. A rescan
+    starting, or one swapping the groups, stops the batch where it is.
+
+    As /confirm does for a pending group, each is unapplied first: a
+    confirm that failed partway left an entry for the files it did move,
+    and apply_pick drops stale entries unread. A group that fails gets its
+    pick and pins put back, or they would read as the reviewer's start on
+    it and a retry would pass it over; the files it did move stay on
+    record for that retry's unapply. One group's failure doesn't stop the
+    rest.
+
+    *still_valid()*, if given, is asked whenever session.evidence_rev has
+    moved since the batch started or last asked: a hand decision between
+    two groups (another tab undoing a win) can take away the very record
+    the batch runs on, and then it stops. "stopped" says why: "rescan",
+    "evidence", or None for a batch that ran to the end."""
+    totals = {"confirmed": 0, "files_moved": 0, "bytes_moved": 0}
+    failures: list[dict] = []
+    seen_rev = session.evidence_rev
+    stopped = None
+
+    def one(i: int, keep: list[int] | None) -> str | None:
+        nonlocal seen_rev
+        if session.generation != generation or (session.status == "scanning" and not session.streaming):
+            return "rescan"
+        if still_valid is not None and session.evidence_rev != seen_rev:
+            seen_rev = session.evidence_rev
+            if not still_valid():
+                return "evidence"
+        g = session.groups[i]
+        if not still_wanted(i, g):
+            return None
+        p = session.params
+        before = (g.current_pick, list(g.also_keep))
+        if keep is not None:
+            # Pinned before the move, so apply_group skips them.
+            g.also_keep = keep[1:]
+        pick = g.current_pick if keep is None else keep[0]
+        sizes = {str(path): int(r["file_size"]) for path, r in zip(g.paths, g.results)}
+        try:
+            unapply_fully(session.manifest, i)
+            apply_pick(
+                g, i, pick, p.dest_dir, p.dry_run, session.manifest,
+                recursive=p.recursive, scan_root=p.directory,
+            )
+        except Exception as exc:  # noqa: BLE001 -- one group's failure must not stop the rest
+            g.current_pick, g.also_keep = before
+            failures.append({"group": i, "error": str(exc)})
+            return None
+        if mark_bulk:
+            session.bulk_confirmed.add(i)
+        totals["confirmed"] += 1
+        entry = next(m for m in session.manifest if m["group"] == i)
+        totals["files_moved"] += len(entry["moved"])
+        totals["bytes_moved"] += sum(sizes.get(m["from"], 0) for m in entry["moved"])
+        return None
+
+    for i, keep in plan:
+        with session.lock:
+            stopped = one(i, keep)
+        if stopped:
+            break
+        # After every group, failed or skipped too: a run of failures (a
+        # full disk) would otherwise hold the lock back to back.
+        time.sleep(BULK_YIELD_SECONDS)
+    return {**totals, "failed": len(failures), "failures": failures, "stopped": stopped}
+
+
+def _claim_bulk(session: Session) -> None:
+    """Take the session's one bulk slot, or refuse. Caller holds the lock and
+    releases the slot when its batch ends. 400, not 409: the page reads 409
+    as "a rescan replaced the groups"."""
+    if session.bulk_running:
+        raise HTTPException(400, "another bulk action is still running; try again when it finishes")
+    session.bulk_running = True
+
+
+def unapply_fully(manifest: list[dict], group_index: int) -> None:
+    """unapply, then refuse to go on if any of the group's moves are still on
+    record: one whose original path is now taken by another file isn't put
+    back, and the apply_pick that follows would drop that record unread --
+    leaving a file in _duplicates/ nothing can undo."""
+    unapply(manifest, group_index)
+    if any(m["group"] == group_index and m["moved"] and not m["dry_run"] for m in manifest):
+        raise RuntimeError(
+            "files an earlier attempt moved couldn't all be put back (something now sits at their "
+            "original path), so this group was left as it is"
+        )
 
 
 def _decided(session: Session, i: int, g: Group, **extra) -> JSONResponse:
@@ -550,11 +665,11 @@ class KeepRequest(BaseModel):
 
 class TrustRequest(BaseModel):
     folder: str
-    # The counts the armed button showed. When given, the trust only goes
-    # ahead if the offer still matches them: the plan is recomputed when the
-    # request lands, and a pick or a streamed group in between can grow it.
-    groups: int | None = None
-    files: int | None = None
+    # The offer's plan fingerprint, as the armed button showed it. When given,
+    # the trust only goes ahead if the plan recomputed when the request lands
+    # is still exactly that one: a pick or a streamed group in between can
+    # change it, even with the counts left the same.
+    plan: str | None = None
 
 
 def create_app(initial_params: ScanParams, token: str) -> FastAPI:
@@ -808,17 +923,18 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             # Before the attempt: a confirm that fails is still the reviewer
             # choosing this pick, and the trust must not decide it for them.
             session.hand_decided.add(i)
+            session.evidence_rev += 1
             try:
                 if g.status == "confirmed":
                     if pick_needs_reapply(session.manifest, i, g):
                         g.status = "pending"
-                        unapply(session.manifest, i)
+                        unapply_fully(session.manifest, i)
                         apply_pick(
                             g, i, g.current_pick, p.dest_dir, p.dry_run, session.manifest,
                             recursive=p.recursive, scan_root=p.directory,
                         )
                 elif g.status in ("pending", "skipped"):
-                    unapply(session.manifest, i)
+                    unapply_fully(session.manifest, i)
                     apply_pick(
                         g, i, g.current_pick, p.dest_dir, p.dry_run, session.manifest,
                         recursive=p.recursive, scan_root=p.directory,
@@ -861,6 +977,7 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             # and still the trust's.
             session.bulk_confirmed.discard(i)
             session.hand_decided.add(i)
+            session.evidence_rev += 1
             return _decided(session, i, g, restored=before - on_disk_moved())
 
     @app.post("/api/group/{i}/undo")
@@ -888,6 +1005,7 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             g.status = "pending"
             session.bulk_confirmed.discard(i)
             session.hand_decided.add(i)
+            session.evidence_rev += 1
             return _decided(session, i, g, restored=before - after)
 
     @app.post("/api/confirm-identical")
@@ -899,34 +1017,23 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
         keeping each one's current pick (and pins): keeping any one of the
         same bytes loses nothing, and a big library holds many such groups.
         Nothing else is touched -- a group that isn't all copies still
-        needs a look. One group's failure (disk full, permission) leaves it
-        pending and the rest go on, as in --auto."""
+        needs a look. Applied by _apply_bulk: one group at a time off the
+        event loop, and one group's failure (disk full, permission) leaves
+        it pending while the rest go on, as in --auto."""
         with session.lock:
             _require_not_scanning(session)
             _require_generation(session, gen)
-            p = session.params
-            confirmed = files_moved = bytes_moved = 0
-            failures = []
-            for i, g in enumerate(session.groups):
-                if g.status != "pending" or not g.all_identical:
-                    continue
-                sizes = {str(path): int(r["file_size"]) for path, r in zip(g.paths, g.results)}
-                try:
-                    apply_pick(
-                        g, i, g.current_pick, p.dest_dir, p.dry_run, session.manifest,
-                        recursive=p.recursive, scan_root=p.directory,
-                    )
-                except Exception as exc:  # noqa: BLE001 -- one group's failure must not stop the rest
-                    failures.append({"group": i, "error": str(exc)})
-                    continue
-                confirmed += 1
-                entry = next(m for m in session.manifest if m["group"] == i)
-                files_moved += len(entry["moved"])
-                bytes_moved += sum(sizes.get(m["from"], 0) for m in entry["moved"])
-            return JSONResponse({
-                "confirmed": confirmed, "files_moved": files_moved, "bytes_moved": bytes_moved,
-                "failed": len(failures), "failures": failures,
-            })
+            _claim_bulk(session)
+            plan = [(i, None) for i, g in enumerate(session.groups) if g.status == "pending" and g.all_identical]
+            generation = session.generation
+        try:
+            result = await asyncio.to_thread(
+                _apply_bulk, session, plan, generation,
+                lambda i, g: g.status == "pending" and g.all_identical, False,
+            )
+        finally:
+            session.bulk_running = False
+        return JSONResponse(result)
 
     @app.post("/api/trust-folder")
     async def trust_folder(
@@ -940,8 +1047,7 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
         win), and nothing short of the reviewer's own record should decide
         hundreds of groups. Each group goes through apply_pick like a
         single confirm -- dry run, the symlink guard and moves.log come with
-        it -- and one group's failure leaves it pending while the rest go
-        on, as in /api/confirm-identical."""
+        it -- in _apply_bulk, one group at a time off the event loop."""
         with session.lock:
             _require_not_scanning(session)
             _require_generation(session, gen)
@@ -950,51 +1056,32 @@ def create_app(initial_params: ScanParams, token: str) -> FastAPI:
             # groups" and reloads with that message.
             if offer is None:
                 raise HTTPException(400, f"{body.folder}/ hasn't won enough of your groups to trust it")
-            if (body.groups, body.files) != (None, None) and (body.groups, body.files) != (offer["groups"], offer["files"]):
-                raise HTTPException(400, "the offer changed since you clicked; check it and click again")
             p = session.params
             folder = tuple(body.folder.split("/"))
-            confirmed = files_moved = bytes_moved = 0
-            failures = []
             # A plain recompute rather than the cache: this runs once per
             # click, and what it moves must come from the paths as they are.
             plan = trust_plan(
                 session.groups, p.directory, folder, exclude=session.bulk_confirmed,
                 applied=_applied(session), hand_decided=session.hand_decided,
             )
-            for i, keep in plan:
-                g = session.groups[i]
-                j = keep[0]
-                # Pinned before the move, so apply_group skips them.
-                before = (g.current_pick, list(g.also_keep))
-                g.also_keep = keep[1:]
-                sizes = {str(path): int(r["file_size"]) for path, r in zip(g.paths, g.results)}
-                try:
-                    # As /confirm does for a pending group: a confirm that
-                    # failed partway left an entry for the files it did
-                    # move, and apply_pick drops stale entries unread.
-                    unapply(session.manifest, i)
-                    apply_pick(
-                        g, i, j, p.dest_dir, p.dry_run, session.manifest,
-                        recursive=p.recursive, scan_root=p.directory,
-                    )
-                except Exception as exc:  # noqa: BLE001 -- one group's failure must not stop the rest
-                    # Back to the suggestion, or the trust's own pick and pins
-                    # would read as the reviewer's start on it, and a retry
-                    # once the disk has room would pass it over. Files it did
-                    # move stay on record; the retry's unapply brings them back.
-                    g.current_pick, g.also_keep = before
-                    failures.append({"group": i, "error": str(exc)})
-                    continue
-                session.bulk_confirmed.add(i)
-                confirmed += 1
-                entry = next(m for m in session.manifest if m["group"] == i)
-                files_moved += len(entry["moved"])
-                bytes_moved += sum(sizes.get(m["from"], 0) for m in entry["moved"])
-            return JSONResponse({
-                "folder": body.folder, "confirmed": confirmed, "files_moved": files_moved,
-                "bytes_moved": bytes_moved, "failed": len(failures), "failures": failures,
-            })
+            # Against the plan about to run, not the offer's copy of it.
+            if body.plan is not None and body.plan != plan_fingerprint(plan):
+                raise HTTPException(400, "the offer changed since you clicked; check it and click again")
+            _claim_bulk(session)
+            generation = session.generation
+
+        def still_trusted() -> bool:
+            # Under the lock (_apply_bulk asks between groups).
+            return any(o["folder"] == body.folder for o in _trust_offers(session))
+
+        try:
+            result = await asyncio.to_thread(
+                _apply_bulk, session, plan, generation,
+                lambda i, g: i not in session.hand_decided and undecided(g), True, still_trusted,
+            )
+        finally:
+            session.bulk_running = False
+        return JSONResponse({"folder": body.folder, **result})
 
     @app.post("/api/scan")
     async def start_scan(req: ScanRequest, _: str = Depends(require_token)) -> JSONResponse:

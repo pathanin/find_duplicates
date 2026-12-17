@@ -1154,7 +1154,7 @@ def _contests(groups: list[Group], scan_root: Path) -> list[Contest]:
     return [contest(g, scan_root) for g in groups]
 
 
-def _undecided(g: Group) -> bool:
+def undecided(g: Group) -> bool:
     """Pending and not yet started on: a pin, or a pick moved off the
     suggestion, is a staged decision that's the reviewer's, not a folder's."""
     return g.status == "pending" and not g.also_keep and g.current_pick == g.suggested_idx
@@ -1168,7 +1168,13 @@ def _evidence(
     levels[d] holds every name a kept file's path took d levels below the
     folder, None where the file itself sat. A win kept in
     Originals/2019/a.jpg adds "2019" to Originals/'s level 0 and None to
-    its level 1. See _supported."""
+    its level 1. See _supported.
+
+    A kept file and its byte-identical copies count as one. Which copy is
+    the suggestion is the filename tie-break, so confirming Backup/IMG_1.jpg
+    over the same bytes in Originals/IMG_1.jpg says nothing about either
+    folder: a folder that held a copy of what was kept didn't lose, and one
+    whose "win" had a copy of the kept file outside it didn't win."""
     if contests is None:
         contests = _contests(groups, scan_root)
     record: dict[Folder, list[int]] = {}
@@ -1181,12 +1187,23 @@ def _evidence(
             kept = {j for j, p in enumerate(g.paths) if str(p) in on_disk}
         else:
             kept = g.kept_indices()
+        # Files that are copies of a kept file, kept ones included -- None
+        # (the usual case, no copies at all) skips the checks below.
+        same = g.identical_to
+        twins = None
+        if any(x is not None for x in same):
+            root_of = [same[j] if j < len(same) and same[j] is not None else j for j in range(len(g.paths))]
+            kept_bytes = {root_of[j] for j in kept}
+            twins = {j for j, r in enumerate(root_of) if r in kept_bytes}
         rels = contests[i].rels
         for folder, idx in contests[i].items():
             held = kept.intersection(idx)
             if not held:
-                record.setdefault(folder, [0, 0])[1] += 1
+                if twins is None or twins.isdisjoint(idx):
+                    record.setdefault(folder, [0, 0])[1] += 1
             elif held == kept:
+                if twins is not None and not twins.issubset(idx):
+                    continue  # a copy of the kept file sat outside: no win
                 record.setdefault(folder, [0, 0])[0] += 1
                 assert rels is not None  # contest() only finds folders with rels
                 shape = levels.setdefault(folder, [])
@@ -1291,7 +1308,7 @@ def _plan(
     """(group index, folder, files to keep) for every group trusting each
     of *folders* would decide. See trust_plan."""
     for i, g in enumerate(groups):
-        if i in hand_decided or not _undecided(g):
+        if i in hand_decided or not undecided(g):
             continue
         rels = contests[i].rels
         for folder, idx in contests[i].items():
@@ -1308,7 +1325,7 @@ def trust_plan(
 ) -> list[tuple[int, list[int]]]:
     """[(group index, files to keep)] for every pending group trusting
     *folder* would decide: it has files both in *folder* and outside it,
-    the reviewer hasn't started on it (_undecided) or decided it by hand
+    the reviewer hasn't started on it (undecided) or decided it by hand
     before (*hand_decided*: a group they confirmed, skipped or undid --
     undone, it looks untouched again, and an undo is a no), their wins
     reach where its files sit (_supported), and no file outside sits in a
@@ -1335,17 +1352,20 @@ def trust_offers(
     Photos/RAW/ is a win of Photos/ too, and Photos/ would be offered for
     no more than Photos/RAW/ itself earned. Most groups decided first, then
     most wins, then the deeper folder. Each:
-    {"folder": "a/b", "wins", "groups", "files", "bytes", "overrides"} --
-    files and bytes are what the plan would move, and overrides counts the
-    groups whose suggested pick is outside the folder, so the reviewer sees
-    how often it beats the score.
+    {"folder": "a/b", "wins", "groups", "files", "bytes", "overrides",
+    "plan"} -- files and bytes are what the plan would move, overrides
+    counts the groups whose suggested pick is outside the folder, so the
+    reviewer sees how often it beats the score, and plan is
+    plan_fingerprint() of the plan itself -- on the first offer only, the
+    one the page shows: hashing every qualifying folder's plan was a third
+    of this function's time on a big library.
 
     /api/state runs this under the session lock after every confirm, so
     it makes two passes over the groups however many folders qualify --
     one plan pass per folder took ~0.9 s on 20,000 groups, a year/month
     tree qualifying 26 of them. *contests* (one contest() per group) lets
     the caller cache the part that depends only on each group's paths.
-    Without it: ~250 ms on those 20,000 groups; with it, ~75."""
+    Without it: ~290 ms on those 20,000 groups; with it, ~85."""
     if contests is None:
         contests = _contests(groups, scan_root)
     record, levels = _evidence(groups, scan_root, exclude, contests, applied)
@@ -1356,8 +1376,10 @@ def trust_offers(
     if not wins:
         return []
     tally: dict[Folder, list[int]] = {}  # folder -> [groups, files, bytes, overrides]
+    plans: dict[Folder, list[tuple[int, list[int]]]] = {}
     for i, folder, keep in _plan(groups, scan_root, wins, contests, record, levels, hand_decided):
         g = groups[i]
+        plans.setdefault(folder, []).append((i, keep))
         t = tally.setdefault(folder, [0, 0, 0, 0])
         t[0] += 1
         t[1] += len(g.paths) - len(keep)
@@ -1366,9 +1388,19 @@ def trust_offers(
     ranked = sorted(tally, key=lambda f: (-tally[f][0], -wins[f], -len(f), "/".join(f)))
     return [
         {"folder": "/".join(f), "wins": wins[f], "groups": tally[f][0], "files": tally[f][1],
-         "bytes": tally[f][2], "overrides": tally[f][3]}
-        for f in ranked
+         "bytes": tally[f][2], "overrides": tally[f][3],
+         "plan": plan_fingerprint(plans[f]) if n == 0 else None}
+        for n, f in enumerate(ranked)
     ]
+
+
+def plan_fingerprint(plan: list[tuple[int, list[int]]]) -> str:
+    """A short id for exactly which groups a plan decides and what it keeps
+    in each. The armed button sends it back: counts alone can stay the same
+    while the groups behind them change (a pinned group dropping out as a
+    streamed one comes in), and the second click must run the plan it
+    described."""
+    return hashlib.blake2b(repr(plan).encode(), digest_size=8).hexdigest()
 
 
 def cached_result(cache: dict, p: Path, st: os.stat_result) -> dict | None:

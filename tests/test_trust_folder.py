@@ -29,8 +29,10 @@ touches are locked here:
 Run: python3 tests/test_trust_folder.py
 """
 
+import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -197,6 +199,25 @@ def test_two_winners_meeting_are_left_for_review() -> None:
     assert dc.trust_plan(groups, ROOT, ("Originals",)) == [(n + 1, [0])]
     assert dc.trust_plan(groups, ROOT, ("Phone",)) == [(n + 2, [0])]
     print("  ok  a group between two winning folders is left for the reviewer")
+
+
+def test_a_copy_of_what_was_kept_is_no_evidence() -> None:
+    """Backup/IMG_1.jpg and Originals/IMG_1.jpg are the same bytes, beside a
+    smaller export. The suggestion is whichever name sorts first; confirming
+    it says the full-size file beats the export, nothing about Backup/
+    against Originals/. Counted, Originals/ took a loss that barred it for
+    good and Backup/ a win it didn't earn."""
+    copies = _group(
+        ["Backup/i.jpg", "Originals/i.jpg", "Exports/i_small.jpg"], status="confirmed",
+        identical_to=[None, 0, None],
+    )
+    groups = _won(dc.TRUST_MIN_WINS) + [copies, _group(["Originals/p.jpg", "Exports/p.jpg"])]
+    record = dc.folder_record(groups, ROOT)
+    assert record[("Originals",)] == [dc.TRUST_MIN_WINS, 0], record
+    assert ("Backup",) not in record, record
+    assert record[("Exports",)] == [0, dc.TRUST_MIN_WINS + 1], "the export still lost"
+    assert [o["folder"] for o in dc.trust_offers(groups, ROOT)] == ["Originals"]
+    print("  ok  a folder holding a copy of the kept file neither wins nor loses")
 
 
 def test_evidence_is_what_was_applied() -> None:
@@ -565,6 +586,267 @@ def test_a_failed_hand_confirm_stays_the_reviewers() -> None:
         print("  ok  a hand confirm that failed keeps the group out of the trust")
 
 
+def test_a_trust_lets_other_requests_in_between_groups() -> None:
+    """The batch takes the session lock one group at a time, and every other
+    request takes that lock on the event loop. A reviewer who pins a file in
+    a group the batch hasn't reached yet gets in, and the batch leaves that
+    group to them; a rescan starting mid-batch stops it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            session = app.state.session
+            plan = [i for i, _ in dc.trust_plan(session.groups, root, ("Originals",))]
+            last = plan[-1]
+            real = web.apply_pick
+            calls = []
+            got_in = {}
+
+            def reviewer():
+                with session.lock:
+                    got_in["after"] = len(calls)
+                    session.groups[last].also_keep = [1]  # a pin, by hand
+
+            def slow(group, i, *a, **kw):
+                calls.append(i)
+                if len(calls) == 1:
+                    threading.Thread(target=reviewer).start()
+                    time.sleep(0.05)  # the reviewer is now waiting on the lock
+                return real(group, i, *a, **kw)
+
+            with mock.patch.object(web, "apply_pick", slow):
+                r = _trust(client, "Originals")
+            assert r.status_code == 200, r.text
+            # Right after the group it arrived during, give or take one.
+            # (Real moves happen to let a waiter in now and then even without
+            # the pause; test_the_batch_hands_the_lock_over_between_groups is
+            # the one that holds the pause in place.)
+            assert got_in["after"] <= 2, f"the reviewer waited out the batch: {got_in}"
+            assert last not in calls and session.groups[last].status == "pending", "the pinned group is theirs"
+            assert r.json()["confirmed"] == len(plan) - 1
+
+        # A rescan starting between groups stops the batch.
+        with tempfile.TemporaryDirectory() as tmp2:
+            root = Path(tmp2).resolve()
+            lib = _library(root)
+            client, app = _client(root)
+            with client:
+                _wait_ready(client)
+                ix = _index(app, lib)
+                _win_all(client, app, lib, ix)
+                session = app.state.session
+                real = web.apply_pick
+                count = []
+
+                def rescan_starts(group, i, *a, **kw):
+                    count.append(i)
+                    out = real(group, i, *a, **kw)
+                    session.status = "scanning"  # what /api/scan sets; streaming stays False
+                    return out
+
+                try:
+                    with mock.patch.object(web, "apply_pick", rescan_starts):
+                        r = _trust(client, "Originals")
+                finally:
+                    session.status = "ready"
+                assert r.json()["stopped"] == "rescan" and r.json()["confirmed"] == 1 and len(count) == 1, r.json()
+        print("  ok  other requests get the lock between groups, and a rescan stops the batch")
+
+
+def test_the_batch_hands_the_lock_over_between_groups() -> None:
+    """threading.Lock isn't fair: a thread that releases it and takes it
+    again at once wins against a waiter almost every time. Without the
+    pause after each group a reviewer's request waited out nearly the whole
+    batch (measured: 50 of 50 groups with CPU-bound work, 40-odd with real
+    moves). Fake moves that only burn CPU make that deterministic."""
+    groups = [_group([f"A/{k}.jpg", f"B/{k}.jpg"], all_identical=True) for k in range(30)]
+    session = web.Session(web.ScanParams(ROOT, 10, True, ROOT / "_duplicates", False))
+    session.groups, session.status = groups, "ready"
+    done = []
+
+    def fake_apply(group, i, keep_idx, dest, dry, manifest, **kw):
+        sum(range(30000))
+        manifest.append({"group": i, "kept": "", "also_kept": [], "moved": [], "dry_run": True})
+        group.status = "confirmed"
+        done.append(i)
+
+    def failing_apply(group, i, *a, **kw):
+        sum(range(30000))
+        done.append(i)
+        raise OSError("disk full")
+
+    for apply, confirmed in ((fake_apply, 30), (failing_apply, 0)):
+        done.clear()
+        for g in groups:
+            g.status = "pending"
+        got_in = {}
+
+        def reviewer():
+            while not done:
+                time.sleep(0.0005)
+            with session.lock:
+                got_in["after"] = len(done)
+
+        t = threading.Thread(target=reviewer)
+        t.start()
+        with mock.patch.object(web, "apply_pick", apply), mock.patch.object(web, "unapply", lambda m, i: None):
+            r = web._apply_bulk(session, [(i, None) for i in range(30)], session.generation, lambda i, g: True, False)
+        t.join()
+        assert r["confirmed"] == confirmed
+        assert got_in["after"] <= 5, f"{apply.__name__}: the waiter got the lock only after {got_in['after']} of 30"
+    print("  ok  a waiting request gets the lock within a few groups of a batch, failing or not")
+
+
+def test_a_trust_stops_when_its_evidence_goes() -> None:
+    """Another tab undoes one of the five wins between two groups of the
+    batch. The record the batch runs on is gone, so it stops; and a rescan
+    that swaps the groups mid-batch stops it the same way."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            session = app.state.session
+            real = web.apply_pick
+            calls = []
+
+            def undo_elsewhere(group, i, *a, **kw):
+                calls.append(i)
+                out = real(group, i, *a, **kw)
+                if len(calls) == 1:
+                    # What /undo does, from another tab, while the batch is
+                    # between groups (here: inside the same lock hold).
+                    w = ix["won0"]
+                    web.unapply(session.manifest, w)
+                    session.groups[w].status = "pending"
+                    session.hand_decided.add(w)
+                    session.evidence_rev += 1
+                return out
+
+            with mock.patch.object(web, "apply_pick", undo_elsewhere):
+                r = _trust(client, "Originals")
+            assert r.json()["stopped"] == "evidence" and r.json()["confirmed"] == 1, r.json()
+            assert len(calls) == 1
+
+            # The generation moving (a rescan's swap) stops it too.
+            client.post(f"/api/group/{ix['won0']}/confirm", params={"token": TOKEN})
+            calls.clear()
+
+            def swap(group, i, *a, **kw):
+                calls.append(i)
+                out = real(group, i, *a, **kw)
+                session.generation += 1
+                return out
+
+            with mock.patch.object(web, "apply_pick", swap):
+                r = _trust(client, "Originals")
+            assert r.json()["stopped"] == "rescan" and len(calls) == 1, r.json()
+        print("  ok  a trust stops when a decision meanwhile takes its record away, or the groups are swapped")
+
+
+def test_one_bulk_action_at_a_time() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            session = app.state.session
+            session.bulk_running = True  # a batch from another tab is mid-way
+            try:
+                assert _trust(client, "Originals").status_code == 400
+                assert client.post("/api/confirm-identical", params={"token": TOKEN}).status_code == 400
+            finally:
+                session.bulk_running = False
+            assert all(p.exists() for p in lib["plain"])
+            r = _trust(client, "Originals")
+            assert r.status_code == 200 and not session.bulk_running, "the slot is released after a batch"
+        print("  ok  a second bulk action is refused while one runs")
+
+
+def test_an_unrestorable_move_keeps_its_record() -> None:
+    """A failed trust moved a file into _duplicates/; before the retry,
+    something new appeared at its original path. unapply can't put it back
+    and keeps the record -- and the retry must then leave the group alone,
+    not apply over it and drop the record unread."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lib = _library(root)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            ix = _index(app, lib)
+            _win_all(client, app, lib, ix)
+            session = app.state.session
+            i = ix["three"]
+            outside = [str(p) for p in lib["three"][1:]]
+            real_move = dc.shutil.move
+            calls = []
+
+            def fail_second(src, dst):
+                if str(src) in outside:
+                    calls.append(src)
+                    if len(calls) == 2:
+                        raise OSError("disk full")
+                return real_move(src, dst)
+
+            with mock.patch.object(dc.shutil, "move", fail_second):
+                _trust(client, "Originals")
+            entry = next(m for m in session.manifest if m["group"] == i)
+            (gone,) = entry["moved"]
+            Path(gone["from"]).write_bytes(b"something new")  # the original path, taken
+            r = _trust(client, "Originals")
+            assert r.json()["failed"] == 1 and r.json()["failures"][0]["group"] == i, r.json()
+            assert next(m for m in session.manifest if m["group"] == i)["moved"] == [gone], "the record stays"
+            assert Path(gone["to"]).exists() and Path(gone["from"]).read_bytes() == b"something new"
+        print("  ok  a move that can't be put back keeps its record, and the group is left alone")
+
+
+def test_keep_one_of_each_unapplies_a_half_moved_group() -> None:
+    """The same guard, through the shared batch: a hand confirm that failed
+    partway on a group of identical copies left a record of what it moved,
+    and Keep one of each used to apply over it unread."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        first = _photo(root / "A/c.jpg", 500, BIG)
+        copies = [first]
+        for name in ("B/c.jpg", "C/c.jpg"):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(first, root / name)
+            copies.append(root / name)
+        client, app = _client(root)
+        with client:
+            _wait_ready(client)
+            session = app.state.session
+            assert len(session.groups) == 1 and session.groups[0].all_identical
+            real_move = dc.shutil.move
+            calls = []
+
+            def fail_second(src, dst):
+                calls.append(src)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+                return real_move(src, dst)
+
+            with mock.patch.object(dc.shutil, "move", fail_second):
+                assert client.post("/api/group/0/confirm", params={"token": TOKEN}).status_code == 500
+            r = client.post("/api/confirm-identical", params={"token": TOKEN})
+            assert r.status_code == 200 and r.json()["confirmed"] == 1 and r.json()["failed"] == 0, r.text
+            assert len(session.manifest[0]["moved"]) == 2, session.manifest
+            client.post("/api/group/0/undo", params={"token": TOKEN})
+            assert all(p.exists() for p in copies), "every copy must still be on record to come back"
+        print("  ok  Keep one of each unapplies a half-moved group before applying it")
+
+
 def test_trust_only_runs_on_the_offer_it_showed() -> None:
     """The button shows a count; the server recomputes the plan when the
     request lands. If they no longer match, nothing moves."""
@@ -577,13 +859,28 @@ def test_trust_only_runs_on_the_offer_it_showed() -> None:
             ix = _index(app, lib)
             _win_all(client, app, lib, ix)
             offer = _state(client)["trust"]
-            stale = {"folder": "Originals", "groups": offer["groups"] - 1, "files": offer["files"]}
+            stale = {"folder": "Originals", "plan": "0" * 16}
             r = client.post("/api/trust-folder", params={"token": TOKEN}, json=stale)
             assert r.status_code == 400 and all(p.exists() for p in lib["plain"]), r.text
-            shown = {"folder": "Originals", "groups": offer["groups"], "files": offer["files"]}
+            shown = {"folder": "Originals", "plan": offer["plan"]}
             r = client.post("/api/trust-folder", params={"token": TOKEN}, json=shown)
             assert r.status_code == 200 and r.json()["confirmed"] == offer["groups"], r.text
-        print("  ok  a trust whose shown counts no longer match moves nothing")
+        print("  ok  a trust whose shown plan no longer matches moves nothing")
+
+
+def test_the_fingerprint_is_the_plan_not_its_counts() -> None:
+    """One eligible group drops out (a pin) as another comes in (a streamed
+    group): same counts, different groups -- and the replacement can move
+    more bytes or override the suggestion. The fingerprint must differ."""
+    base = _won(dc.TRUST_MIN_WINS)
+    a = _group(["Originals/a.jpg", "Exports/a.jpg"])
+    b = _group(["Exports/b.jpg", "Originals/b.jpg"])
+    before = dc.trust_offers(base + [a], ROOT)[0]
+    a.also_keep = [1]
+    after = dc.trust_offers(base + [a, b], ROOT)[0]
+    assert (before["groups"], before["files"]) == (after["groups"], after["files"])
+    assert before["plan"] != after["plan"], (before, after)
+    print("  ok  the same counts over different groups give a different plan fingerprint")
 
 
 def test_failed_skip_keeps_the_group_the_trusts() -> None:
@@ -666,6 +963,7 @@ def main() -> None:
         test_plan_leaves_started_and_ambiguous_groups,
         test_wins_from_one_subfolder_dont_vouch_for_its_parent,
         test_evidence_is_what_was_applied,
+        test_a_copy_of_what_was_kept_is_no_evidence,
         test_wins_must_reach_the_branch_a_file_is_in,
         test_two_winners_meeting_are_left_for_review,
         test_contest_cache_follows_the_group_list,
@@ -676,6 +974,13 @@ def main() -> None:
         test_decisions_carry_the_offer,
         test_failed_skip_keeps_the_group_the_trusts,
         test_trust_only_runs_on_the_offer_it_showed,
+        test_the_fingerprint_is_the_plan_not_its_counts,
+        test_a_trust_stops_when_its_evidence_goes,
+        test_one_bulk_action_at_a_time,
+        test_an_unrestorable_move_keeps_its_record,
+        test_a_trust_lets_other_requests_in_between_groups,
+        test_the_batch_hands_the_lock_over_between_groups,
+        test_keep_one_of_each_unapplies_a_half_moved_group,
         test_a_failed_hand_confirm_stays_the_reviewers,
         test_an_undone_group_is_not_trusted_again,
         test_half_moved_group_is_unapplied_first,
