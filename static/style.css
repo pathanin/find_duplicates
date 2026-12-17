@@ -379,6 +379,8 @@ button { font-family: inherit; }
   text-underline-offset: 2px;
   cursor: pointer;
 }
+/* A folder name is one unbroken word, often longer than the rail. */
+.queue-bulk { overflow-wrap: anywhere; }
 .queue-bulk:hover { color: var(--primary-bright); }
 .queue-bulk.is-armed { color: var(--ink); font-weight: 700; }
 .queue-bulk:disabled { color: var(--graphite); cursor: default; }
@@ -1069,6 +1071,9 @@ button { font-family: inherit; }
   }
   .queue-head .queue-count, .queue-head .meter { grid-column: 1; }
   .queue-bulk { grid-column: 2; grid-row: 1 / span 2; align-self: center; margin: 0; max-width: 18ch; }
+  /* Both bulk actions offered at once: one row each, or they overlap. */
+  .queue-head:has(#btn-trust:not([hidden])) #btn-identical:not([hidden]) { grid-row: 1; }
+  #btn-identical:not([hidden]) ~ #btn-trust:not([hidden]) { grid-row: 2; }
   .queue-left { font: var(--display-xs); font-variant-numeric: tabular-nums; }
   .queue-total { font: var(--caption-sm); }
   .meter { width: 130px; margin: 0; }
