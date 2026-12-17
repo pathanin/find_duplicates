@@ -204,6 +204,7 @@ def test_half_spectrum_sums_like_the_full_one() -> None:
         dy2 = np.minimum(rows, h - rows) ** 2
         dx2 = np.arange(w // 2 + 1) ** 2
         r_half = np.sqrt(dx2[None, :] + dy2[:, None]).astype(np.int32)
+        assert np.array_equal(ciq._ring_indices(h, w), r_half), (h, w)
         got = np.bincount(r_half.ravel(), half.ravel())
 
         assert half.shape == (h, w // 2 + 1), (h, w, half.shape)

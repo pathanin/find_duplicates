@@ -214,24 +214,34 @@ def find_images(directory: Path, recursive: bool = False, exclude_dir: Path | No
     move destination) is then required to keep a re-scan from picking up
     files already moved out by a prior run; it's meaningless (and ignored) in
     non-recursive mode since the default destination (<directory>/_duplicates)
-    already sits below the top level iterdir() looks at."""
-    if not recursive:
-        return sorted(p for p in directory.iterdir() if _is_image_name(p.name) and p.is_file())
-    exclude_resolved = exclude_dir.resolve() if exclude_dir is not None else None
+    already sits below the top level."""
+    exclude = exclude_dir.resolve() if recursive and exclude_dir is not None else None
     found = []
-    # os.walk rather than rglob so a skipped folder is pruned, not walked and
-    # filtered: a Photos library alone can hold a hundred thousand files.
-    for root, dirnames, filenames in os.walk(directory):
-        dirnames[:] = [d for d in dirnames if not _skipped_dir(d)]
-        for name in filenames:
-            if not _is_image_name(name):
+    pending = [directory]
+    while pending:
+        folder = pending.pop()
+        # Resolve once per directory. Only a symlink can put an individual
+        # file in the destination when its containing directory is outside.
+        try:
+            if exclude is not None and folder.resolve().is_relative_to(exclude):
                 continue
-            p = Path(root) / name
-            if not p.is_file():
-                continue
-            if exclude_resolved is not None and p.resolve().is_relative_to(exclude_resolved):
-                continue
-            found.append(p)
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if recursive and entry.is_dir(follow_symlinks=False):
+                            if not _skipped_dir(entry.name):
+                                pending.append(folder / entry.name)
+                        elif _is_image_name(entry.name) and entry.is_file():
+                            path = folder / entry.name
+                            if exclude is not None and entry.is_symlink() and path.resolve().is_relative_to(exclude):
+                                continue
+                            found.append(path)
+                    except OSError:
+                        continue  # entry vanished or became unreadable
+        except OSError:
+            if not recursive:
+                raise
+            # Like os.walk, skip inaccessible subtrees.
     return sorted(found)
 
 
@@ -452,7 +462,7 @@ def phash_pair(gray: np.ndarray) -> tuple[int, int]:
     and DCT are shared, so the wider hash costs essentially nothing on top of
     a decode that dominates either way.
 
-    The hash cache keys on path + mtime + size, not on this function's code,
+    The hash cache keys on path and file version, not on this function's code,
     so a rescan within one process would serve old hashes after an edit here.
     That cache lives in memory only and dies with the process -- restart the
     tool after changing this or load_hash_gray and you're testing the new
@@ -475,8 +485,9 @@ def hamming(a: int, b: int) -> int:
 _POPCOUNT8 = np.unpackbits(
     np.arange(256, dtype=np.uint8)[:, None], axis=1).sum(1).astype(np.uint8)
 
-# Byte budget for the sweep's XOR temp; shrink in tests to force >1 block.
-_SWEEP_XOR_BYTE_BUDGET = 32_000_000
+# Per-worker XOR tile. A 512 x 512 tile keeps the hot arrays small even when
+# every pair needs the wider confirmation check. Tests shrink this further.
+_SWEEP_XOR_BYTE_BUDGET = 512 * 512 * 8
 
 
 def _popcount(arr: np.ndarray) -> np.ndarray:
@@ -485,20 +496,6 @@ def _popcount(arr: np.ndarray) -> np.ndarray:
         return np.bitwise_count(arr)
     except AttributeError:
         return _POPCOUNT8[arr.view(np.uint8).reshape(*arr.shape, -1)].sum(-1)
-
-
-def _pack_hashes(values, nlanes: int) -> tuple[np.ndarray, np.ndarray]:
-    """Pack a list of int hashes (or None) into an (n, nlanes) uint64 array
-    (big-endian bytes viewed as uint64 -- lane order and endianness don't
-    matter to XOR or popcount). None rows are zeroed and flagged in `valid`."""
-    n = len(values)
-    arr = np.zeros((n, nlanes * 8), dtype=np.uint8)
-    valid = np.zeros(n, dtype=bool)
-    for i, v in enumerate(values):
-        if v is not None:
-            arr[i] = np.frombuffer(v.to_bytes(nlanes * 8, "big"), dtype=np.uint8)
-            valid[i] = True
-    return arr.view(np.uint64), valid
 
 
 class UnionFind:
@@ -523,18 +520,82 @@ class UnionFind:
             self.rank[ra] += 1
 
 
+def _match_hashes(unique: list[tuple[int, int]], threshold: int) -> UnionFind:
+    """Connect distinct hashes using only the upper triangle of tiles."""
+    n = len(unique)
+    uf = UnionFind(n)
+    if n < 2:
+        return uf
+    if threshold >= 64:
+        for i in range(1, n):
+            uf.union(0, i)
+        return uf
+
+    h64 = np.fromiter((h[0] for h in unique), dtype=np.uint64, count=n)
+    # Byte order within each lane doesn't affect XOR/popcount.
+    h256 = None
+    if threshold <= DEFAULT_HASH_THRESHOLD:
+        packed = b"".join(h[1].to_bytes(32, "big") for h in unique)
+        h256 = np.frombuffer(packed, dtype=np.uint64).reshape(n, 4)
+
+    block = max(1, math.isqrt(_SWEEP_XOR_BYTE_BUDGET // 8))
+    lock = threading.Lock()
+
+    def sweep_row(start: int) -> None:
+        rows = h64[start:start + block, None]
+        for col in range(start, n, block):
+            dist = _popcount(rows ^ h64[None, col:col + block])
+            # Most tiles of unrelated photos have no candidates. A reduction
+            # avoids building and searching a mask in that common case.
+            if start == col:
+                np.fill_diagonal(dist, 65)
+            if dist.min() > threshold:
+                continue
+            ii, jj = np.divmod(np.flatnonzero(dist <= threshold), dist.shape[1])
+            if start == col:
+                upper = ii < jj
+                ii, jj = ii[upper], jj[upper]
+            ii += start
+            jj += col
+            if h256 is not None:
+                d256 = _popcount(h256[ii] ^ h256[jj]).sum(axis=1, dtype=np.int16)
+                keep = d256 <= CONFIRM_HASH_THRESHOLD
+                ii, jj = ii[keep], jj[keep]
+            with lock:
+                for a, b in zip(ii.tolist(), jj.tolist()):
+                    uf.union(a, b)
+
+    starts = range(0, n, block)
+    # NumPy releases the GIL for each tile. Limit the simultaneous scratch
+    # arrays and avoid starting a pool for small scans.
+    if n >= 4096 and THREAD_POOL_WORKERS > 1:
+        with ThreadPoolExecutor(max_workers=min(4, THREAD_POOL_WORKERS)) as executor:
+            list(executor.map(sweep_row, starts))
+    else:
+        for start in starts:
+            sweep_row(start)
+    return uf
+
+
+@lru_cache(maxsize=4096)
+def _resolved_directory(folder: Path) -> Path:
+    return folder.resolve()
+
+
 @lru_cache(maxsize=None)
 def _cache_key(p: Path) -> str:
-    """Resolved path string, the key both scan caches use. Memoized because
-    resolve() runs 2-4 times per file per scan (a lookup and a store in each
-    of the hash and analyze caches) and is a per-path-component readlink
-    round-trip on the NAS/SMB shares this tool is built for -- ~10 us on
-    local APFS, unmeasured but plausibly far worse there. Safe to memoize
-    because it only ever produces cache keys: a symlink repointed mid-session
-    would at worst cost that file a re-hash.
-    ponytail: unbounded, one string per path seen this process -- bound it if
-    a single process ever scans enough distinct paths for that to matter."""
-    return str(p.resolve())
+    """Resolve shared parent components once per folder. Keep symlink
+    filenames distinct so cached results always name the requested file."""
+    return str(_resolved_directory(p.parent) / p.name)
+
+
+def _file_version(st: os.stat_result) -> tuple:
+    """Identify a file version even after a same-sized replacement with
+    preserved mtime. A stale full digest could mark distinct files identical."""
+    # Keep ctime last so the between-phase check can distinguish a
+    # possible metadata-only change from a replacement.
+    return (st.st_size, st.st_mtime_ns, getattr(st, "st_dev", None),
+            getattr(st, "st_ino", None), getattr(st, "st_ctime_ns", None))
 
 
 def cached_hash(cache: dict, p: Path, st: os.stat_result) -> tuple[int, int] | None:
@@ -543,14 +604,14 @@ def cached_hash(cache: dict, p: Path, st: os.stat_result) -> tuple[int, int] | N
     decode/hash last time) -- a permanently-corrupt file is simply re-attempted
     every run, no worse than today's uncached behavior for that one file."""
     entry = cache.get(_cache_key(p))
-    if entry is None or entry.get("mtime") != st.st_mtime_ns or entry.get("size") != st.st_size:
+    if entry is None or entry.get("version") != _file_version(st):
         return None
     return entry["hash"]
 
 
 def store_hash(cache: dict, p: Path, st: os.stat_result,
                hash_value: tuple[int, int] | None) -> None:
-    cache[_cache_key(p)] = {"mtime": st.st_mtime_ns, "size": st.st_size, "hash": hash_value}
+    cache[_cache_key(p)] = {"version": _file_version(st), "hash": hash_value}
 
 
 def _stat_paths(paths: list[Path]) -> tuple[list[Path], dict[Path, os.stat_result]]:
@@ -589,7 +650,7 @@ def group_duplicates(
     digests: dict[Path, bytes | None] | None = None,
 ) -> list[list[Path]]:
     """Groups `paths` by perceptual-hash Hamming distance, reusing `cache`
-    for files whose (mtime, size) haven't changed (see cached_hash/
+    for files whose version hasn't changed (see cached_hash/
     store_hash above) so a re-scan of an already-hashed directory doesn't
     re-decode every old file. The uncached subset always hashes through a
     thread pool -- see THREAD_POOL_WORKERS for why threads (not a process
@@ -639,7 +700,8 @@ def group_duplicates(
         finally:
             cv2.setNumThreads(original_cv2_threads)
 
-    hash_list = [hashes[p] for p in paths]
+    if threshold < 0:
+        return []
 
     # Raising *threshold* is the documented way to ask for looser matching
     # ("Raise the threshold" is what the UI suggests when a scan finds too
@@ -649,33 +711,19 @@ def group_duplicates(
     # accepted the false positives that come with it.
     confirm = threshold <= DEFAULT_HASH_THRESHOLD
 
-    n = len(paths)
-    uf = UnionFind(n)
-    h64, valid = _pack_hashes([h[0] if h is not None else None for h in hash_list], 1)
-    h64 = h64.reshape(-1)
-    h256, _ = _pack_hashes([h[1] if h is not None else None for h in hash_list], 4)
-
-    # ponytail: O(n^2) vectorized-popcount sweep -- bit-identical to the old
-    # double loop, ~7-30x faster. Add pigeonhole-LSH banding if n routinely
-    # exceeds ~100k. Blocked over rows to bound the XOR temp to the byte budget.
-    block = max(1, _SWEEP_XOR_BYTE_BUDGET // (8 * max(n, 1)))
-    for start in range(0, n, block):
-        d64 = _popcount(h64[start:start + block, None] ^ h64[None, :])
-        ii, jj = np.nonzero(d64 <= threshold)
-        ii = ii + start
-        sel = (jj > ii) & valid[ii] & valid[jj]
-        ii, jj = ii[sel], jj[sel]
-        if confirm and ii.size:
-            d256 = _popcount(h256[ii] ^ h256[jj]).sum(axis=1, dtype=np.int16)
-            keep = d256 <= CONFIRM_HASH_THRESHOLD
-            ii, jj = ii[keep], jj[keep]
-        for a, b in zip(ii.tolist(), jj.tolist()):
-            uf.union(a, b)
-
+    # Equal active hashes have exactly the same neighbors. Compare each
+    # distinct key only once, then expand in input order so neither copies
+    # nor the order in which workers joined components can reorder a group.
+    indices: dict[tuple[int, int], int] = {}
+    rows = []
+    for p in paths:
+        h = hashes[p]
+        if h is not None:
+            key = h if confirm else (h[0], 0)
+            rows.append((p, indices.setdefault(key, len(indices))))
+    uf = _match_hashes(list(indices), threshold)
     clusters: dict[int, list[Path]] = {}
-    for i, p in enumerate(paths):
-        if hash_list[i] is None:
-            continue
+    for p, i in rows:
         clusters.setdefault(uf.find(i), []).append(p)
 
     return [members for members in clusters.values() if len(members) > 1]
@@ -1047,7 +1095,7 @@ def apply_pick(
 
 def cached_result(cache: dict, p: Path, st: os.stat_result) -> dict | None:
     entry = cache.get(_cache_key(p))
-    if entry is None or entry.get("mtime") != st.st_mtime_ns or entry.get("size") != st.st_size:
+    if entry is None or entry.get("version") != _file_version(st):
         return None
     try:
         result = dict(entry["result"])
@@ -1058,7 +1106,7 @@ def cached_result(cache: dict, p: Path, st: os.stat_result) -> dict | None:
 
 
 def store_result(cache: dict, p: Path, st: os.stat_result, result: dict) -> None:
-    cache[_cache_key(p)] = {"mtime": st.st_mtime_ns, "size": st.st_size, "result": dict(result)}
+    cache[_cache_key(p)] = {"version": _file_version(st), "result": dict(result)}
 
 
 # analyze() works on the full-resolution image (the metrics must; see the
@@ -1138,10 +1186,10 @@ _SAMPLE_BYTES = 1 << 16
 
 
 def _sample_digest(path: Path) -> bytes | None:
-    """blake2b of three windows -- start, middle, end -- of the file: enough
+    """SHA-256 of three windows -- start, middle, end -- of the file: enough
     to tell two different files of one size apart without reading either
     whole. Only ever rules a copy *out*; a match still needs _file_digest."""
-    h = hashlib.blake2b(digest_size=16)
+    h = hashlib.sha256()
     try:
         with open(path, "rb") as f:
             size = os.fstat(f.fileno()).st_size
@@ -1168,9 +1216,13 @@ def _copies_by_original(paths: list[Path], stats: dict[Path, os.stat_result],
         by_size.setdefault(stats[p].st_size, []).append(p)
     candidates = [p for same in by_size.values() if len(same) > 1 for p in same]
     unread = [p for p in candidates if p not in digests]
-    samples = dict(zip(unread, executor.map(_sample_digest, unread)))
+    # When the three windows would cover the whole file anyway, read it
+    # just once. For larger files only matching samples justify a full read.
+    large = [p for p in unread if stats[p].st_size > 3 * _SAMPLE_BYTES]
+    samples = dict(zip(large, executor.map(_sample_digest, large)))
     seen = Counter((stats[p].st_size, s) for p, s in samples.items() if s is not None)
-    alike = [p for p, s in samples.items() if s is not None and seen[stats[p].st_size, s] > 1]
+    alike = [p for p in unread if p not in samples]
+    alike.extend(p for p, s in samples.items() if s is not None and seen[stats[p].st_size, s] > 1)
     digests.update(zip(alike, executor.map(_file_digest, alike)))
     first: dict[bytes, Path] = {}
     copies: dict[Path, list[Path]] = {}
@@ -1189,8 +1241,8 @@ def analyze_paths(paths: list[Path], cache: dict,
                   precomputed_stats: dict[Path, os.stat_result] | None = None,
                   progress_callback=None, done_callback=None,
                   digests: dict[Path, bytes | None] | None = None) -> dict[Path, dict]:
-    """analyze() every path, reusing `cache` for files whose (mtime, size)
-    haven't changed and running the rest through a thread pool (analyze()'s
+    """analyze() every path, reusing `cache` for files whose version
+    hasn't changed and running the rest through a thread pool (analyze()'s
     cv2/numpy calls release the GIL -- see the comments at
     THREAD_POOL_WORKERS's definition).
 
@@ -1198,7 +1250,7 @@ def analyze_paths(paths: list[Path], cache: dict,
     bytes always score the same, and copies are the commonest duplicate
     there is. Each copy still gets a result dict of its own (score_group
     writes into each), its own cache entry, callback and progress tick.
-    *digests*, if given, memoizes the blake2b digests read to find them
+    *digests*, if given, memoizes the full digests read to find them
     (build_groups shares it with _identical_to).
 
     If *precomputed_stats* is provided it is used instead of calling stat()
@@ -1278,7 +1330,7 @@ def analyze_paths(paths: list[Path], cache: dict,
 
 
 def _file_digest(path: Path) -> bytes | None:
-    h = hashlib.blake2b(digest_size=32)
+    h = hashlib.sha256()
     try:
         with open(path, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -1299,25 +1351,25 @@ def _identical_to(paths: list[Path], results: list[dict],
     if digests is None:
         digests = {}
 
-    def digest(j: int) -> bytes | None:
-        if paths[j] not in digests:
-            digests[paths[j]] = _file_digest(paths[j])
-        return digests[paths[j]]
+    # Index ties once. Scanning every earlier file for each member turns
+    # a large group of different exports into a quadratic Python loop.
+    ties: dict[tuple, list[int]] = {}
+    for j, result in enumerate(results):
+        ties.setdefault((result.get("file_size"), result["quality_score"]), []).append(j)
 
-    out: list[int | None] = []
-    for j in range(len(paths)):
-        match = None
-        for k in range(j):
-            if out[k] is not None:
-                continue  # k's own original was already compared
-            if (results[k].get("file_size") != results[j].get("file_size")
-                    or results[k]["quality_score"] != results[j]["quality_score"]):
-                continue
-            dj = digest(j)
-            if dj is not None and dj == digest(k):
-                match = k
-                break
-        out.append(match)
+    out: list[int | None] = [None] * len(paths)
+    for indices in ties.values():
+        if len(indices) < 2:
+            continue
+        first: dict[bytes, int] = {}
+        for j in indices:
+            path = paths[j]
+            if path not in digests:
+                digests[path] = _file_digest(path)
+            digest = digests[path]
+            if digest is not None:
+                out[j] = first.get(digest)
+                first.setdefault(digest, j)
     return out
 
 
@@ -1427,7 +1479,7 @@ def build_groups(
     what makes a rescan of an already-scanned library cheap (the web UI's
     Session does exactly that); omitting them means every path is recomputed
     from scratch, which is the right default for one-shot --auto runs. Both
-    key on path + mtime + size, so entries stay valid across rescans with a
+    key on path and file version, so entries stay valid across rescans with a
     different threshold or recursive setting -- neither affects a file's hash
     or its quality metrics.
 
@@ -1456,11 +1508,30 @@ def build_groups(
         entries = (hash_cache.get(_cache_key(p)) for p in paths)
         stats["unreadable"] = sum(1 for e in entries if e is not None and e["hash"] is None)
 
-    # Compute stats for the grouped files once and pass to analyze_paths,
-    # rather than letting it call stat() again on files already stat()'d
-    # during the hash phase (the same Path objects are reused).
+    # Recheck grouped files before analysis. Files may be replaced or
+    # disappear during hashing. A replacement must not inherit the old
+    # file's group or digest, even if its name and size are unchanged.
     grouped_paths = [p for members in raw_groups for p in members]
     grouped_paths, grouped_stats = _stat_paths(grouped_paths)
+    for p in grouped_paths:
+        entry = hash_cache.get(_cache_key(p))
+        st = grouped_stats[p]
+        version = _file_version(st)
+        if entry is not None and entry["version"] == version:
+            if "digest" in entry:
+                digests[p] = entry["digest"]
+            continue
+        # A ctime-only change can be chmod or an in-place edit with mtime
+        # restored. Recheck both perceptual hashes before keeping the match.
+        # Even if they agree, byte identity needs a fresh full digest.
+        if (entry is not None and entry["version"][:-1] == version[:-1]
+                and _hash_one(p) == entry["hash"]):
+            digests.pop(p, None)
+            store_hash(hash_cache, p, st, entry["hash"])
+            continue
+        del grouped_stats[p]
+        if stats is not None:
+            stats["unreadable"] += 1
 
     # Publish each group as soon as its own files finish analyzing, instead
     # of after the whole analyze phase. Every grouped file is still handed to
@@ -1475,7 +1546,7 @@ def build_groups(
     # submission order anyway, so waiting for group N before publishing N+1
     # costs nothing in practice.
     groups: list[Group] = []
-    kept = set(grouped_paths)
+    kept = grouped_stats.keys()
     remaining = [sum(1 for p in members if p in kept) for members in raw_groups]
     owner = {p: gi for gi, members in enumerate(raw_groups) for p in members if p in kept}
     analyzed: dict[Path, dict] = {}
@@ -1507,4 +1578,9 @@ def build_groups(
     # Nothing calls back for a group whose every file vanished between
     # find_images and _stat_paths, so those are flushed (and dropped) here.
     publish_ready()
+    # _identical_to can discover new ties on a partial rescan. Keep
+    # successful reads only, so a transient read error is retried.
+    for p, digest in digests.items():
+        if digest is not None and p in grouped_stats:
+            hash_cache[_cache_key(p)]["digest"] = digest
     return groups

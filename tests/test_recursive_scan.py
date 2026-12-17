@@ -5,10 +5,12 @@ and the web UI's display labels.
 Run: python3 test_recursive_scan.py
 """
 
+import os
 import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -86,6 +88,27 @@ def test_find_images_recursive_excludes_dest_dir() -> None:
             f"expected dest_dir contents excluded, got {found}"
         )
         print("  ok  recursive scan excludes files already inside dest_dir")
+
+
+def test_recursive_prunes_destination_and_checks_file_links() -> None:
+    """Do not enumerate the destination or follow a folder link into it.
+    File symlinks still need their targets checked individually."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dest = root / "archive" / "moved"
+        source = root / "album" / "photo.jpg"
+        moved = dest / "old.jpg"
+        save_jpeg(make_texture(100, 100, 1), source)
+        save_jpeg(make_texture(100, 100, 2), moved)
+        (root / "old.jpg").symlink_to(moved)
+        (root / "alias").symlink_to(dest, target_is_directory=True)
+        link = root / "new.jpg"
+        link.symlink_to(source)
+        with patch.object(os, "scandir", wraps=os.scandir) as listing:
+            found = dc.find_images(root, recursive=True, exclude_dir=root / "alias")
+        assert found == sorted([source, link]), found
+        assert {Path(c.args[0]) for c in listing.call_args_list} == {root, source.parent, dest.parent}
+        print("  ok  destination subtree pruned and file links into it excluded")
 
 
 def test_find_images_recursive_skips_app_libraries_and_system_folders() -> None:
@@ -248,6 +271,7 @@ def main() -> None:
         test_find_images_flat_default_ignores_subdirs,
         test_find_images_recursive_finds_nested,
         test_find_images_recursive_excludes_dest_dir,
+        test_recursive_prunes_destination_and_checks_file_links,
         test_find_images_recursive_skips_app_libraries_and_system_folders,
         test_find_images_scans_a_skipped_kind_of_folder_when_it_is_the_root,
         test_compute_dest_preserves_relative_path,

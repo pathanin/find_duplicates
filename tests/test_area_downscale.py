@@ -124,12 +124,33 @@ def test_weights_are_a_mean_within_bounds() -> None:
     print("  ok  every output sample's weights are a mean (sum 1 within cv2's tolerance) and stay in bounds")
 
 
+def test_cached_bands_depend_only_on_row_counts() -> None:
+    """A second width and different pixels can reuse the row weights, but
+    no pixels may leak from a previous image. A panorama taller than the
+    cache limit must still shrink without retaining its weights."""
+    ciq._cached_area_bands.cache_clear()
+    first = textured(1277, 800, 42)
+    second = textured(1277, 900, 43)
+    ciq.area_downscale(first, 500, 512)
+    warm = ciq.area_downscale(second, 491, 512)
+    assert ciq._cached_area_bands.cache_info().hits == 1
+    ciq._cached_area_bands.cache_clear()
+    assert np.array_equal(warm, ciq.area_downscale(second, 491, 512))
+    tall = textured(20000, 40, 44)
+    got = ciq.area_downscale(tall, 30, 1024)
+    want = cv2.resize(tall, (30, 1024), interpolation=cv2.INTER_AREA)
+    assert np.abs(got - want).max() < 5e-4
+    assert ciq._cached_area_bands.cache_info().currsize == 1
+    print("  ok  shared row weights preserve pixels and unusually tall plans stay uncached")
+
+
 def main() -> None:
     tests = [
         test_matches_cv2_within_float32_rounding,
         test_sharpness_and_cutoff_unmoved,
         test_everything_else_goes_to_cv2,
         test_weights_are_a_mean_within_bounds,
+        test_cached_bands_depend_only_on_row_counts,
     ]
     for test in tests:
         print(f"{test.__name__}:")

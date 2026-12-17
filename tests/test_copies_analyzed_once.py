@@ -8,8 +8,8 @@ spends ~0.9 s just decoding for its hash. The same bytes always hash and
 score the same, so every copy after the first was pure waste: half the
 analyze phase on tests/Test-image, which is nothing but such pairs.
 
-Only files that share a size with another are looked at, and those get a
-glance at three windows before anyone reads a file whole -- a folder of one
+Only files that share a size with another are looked at, and larger ones get
+a glance at three windows before anyone reads a file whole -- a folder of one
 camera's uncompressed TIFFs is all one size. Then one file per content is
 hashed and analyzed, and each copy is handed results of its own. Each part
 of that is load-bearing:
@@ -26,10 +26,12 @@ of that is load-bearing:
 Run: python3 tests/test_copies_analyzed_once.py
 """
 
+import os
 import shutil
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -259,6 +261,150 @@ def test_no_copies_no_digests(tmp: Path) -> None:
     print("  ok  no size collisions, nothing read to look for copies")
 
 
+def test_rescan_reuses_only_unchanged_full_digests(tmp: Path) -> None:
+    """Bulk confirm trusts all_identical. Replacing a file with a different
+    metadata trailer must break the tie even with identical pixels, size
+    and mtime. The unaffected copy should cost no extra file reads."""
+    a, b = tmp / "a.jpg", tmp / "b.jpg"
+    ok, jpg = cv2.imencode(".jpg", textured(240, 320, 87))
+    assert ok
+    a.write_bytes(jpg.tobytes() + b"first")
+    shutil.copyfile(a, b)
+    before = b.stat()
+    assert before.st_size < 3 * dc._SAMPLE_BYTES
+    caches = dict(hash_cache={}, analyze_cache={}, progress_callback=lambda *a: None)
+
+    def scan():
+        group, = dc.build_groups(tmp, 10, **caches)
+        return group
+
+    with patch.object(dc, "_sample_digest", side_effect=AssertionError("small file sampled twice")):
+        with CountingDigest() as cold:
+            assert scan().all_identical
+        assert cold.calls == {"a.jpg": 1, "b.jpg": 1}, cold.calls
+        with CountingDigest() as warm:
+            assert scan().identical_to == [None, 0]
+        assert not warm.calls, warm.calls
+
+    replacement = tmp / "replacement"
+    replacement.write_bytes(jpg.tobytes() + b"other")
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    replacement.replace(b)
+    assert b.stat().st_size == before.st_size and b.stat().st_mtime_ns == before.st_mtime_ns
+    with CountingDigest() as changed, CountingAnalyze() as analyzed:
+        group = scan()
+    assert changed.calls == {"b.jpg": 1} and analyzed.calls == {"b.jpg": 1}
+    assert not group.all_identical and group.identical_to == [None, None]
+    with CountingDigest() as again:
+        assert not scan().all_identical
+    assert not again.calls, again.calls
+    print("  ok  a rescan rereads just the replacement, even with preserved size and mtime")
+
+
+def test_in_place_edit_invalidates_digest(tmp: Path) -> None:
+    """Unlike a rename, a same-length in-place edit can leave ctime as
+    the only evidence that a cached digest no longer describes the file."""
+    a, b = tmp / "a.jpg", tmp / "b.jpg"
+    ok, jpg = cv2.imencode(".jpg", textured(240, 320, 88))
+    assert ok
+    a.write_bytes(jpg.tobytes() + b"first")
+    shutil.copyfile(a, b)
+    caches = dict(hash_cache={}, analyze_cache={}, progress_callback=lambda *a: None)
+    group, = dc.build_groups(tmp, 10, **caches)
+    assert group.all_identical
+    before = b.stat()
+    with b.open("r+b") as f:
+        f.seek(-5, os.SEEK_END)
+        f.write(b"other")
+    os.utime(b, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = b.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino, before.st_size, before.st_mtime_ns)
+    assert after.st_ctime_ns != before.st_ctime_ns
+    with CountingDigest() as changed:
+        group, = dc.build_groups(tmp, 10, **caches)
+    assert changed.calls == {"b.jpg": 1}, changed.calls
+    assert not group.all_identical and group.identical_to == [None, None]
+    print("  ok  an in-place edit with restored mtime invalidates the old digest")
+
+
+def test_permission_change_during_hashing_keeps_group(tmp: Path) -> None:
+    """A chmod changes ctime without changing either photo. It should
+    trigger a fresh comparison, not hide the pair as unreadable."""
+    a, b = tmp / "a.jpg", tmp / "b.jpg"
+    cv2.imwrite(str(a), textured(120, 160, 89))
+    shutil.copyfile(a, b)
+    before = b.stat()
+
+    def on_progress(label, done, total):
+        if label == "Hashing" and done == total:
+            b.chmod(before.st_mode ^ 0o100)
+
+    stats = {}
+    with CountingDigest() as reads:
+        groups = dc.build_groups(tmp, 10, progress_callback=on_progress, stats=stats)
+    assert b.stat().st_ctime_ns != before.st_ctime_ns
+    assert stats == {"images": 2, "unreadable": 0}, stats
+    assert len(groups) == 1 and groups[0].paths == [a, b] and groups[0].all_identical
+    assert reads.calls == {"a.jpg": 1, "b.jpg": 2}, reads.calls
+    print("  ok  a permission change during hashing keeps the pair after a fresh check")
+
+
+def test_pixel_change_during_hashing_invalidates_match(tmp: Path) -> None:
+    """Same inode, size and mtime as the chmod case, but a different
+    photo. The original perceptual match is no longer valid."""
+    a, b = tmp / "a.bmp", tmp / "b.bmp"
+    cv2.imwrite(str(a), textured(120, 160, 90))
+    shutil.copyfile(a, b)
+    ok, other = cv2.imencode(".bmp", textured(120, 160, 91))
+    before = b.stat()
+    assert ok and other.nbytes == before.st_size
+
+    def on_progress(label, done, total):
+        if label == "Hashing" and done == total:
+            with b.open("r+b") as f:
+                f.write(other.tobytes())
+            os.utime(b, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    groups = dc.build_groups(tmp, 10, progress_callback=on_progress)
+    assert not groups, "an unrelated image inherited the original match"
+    print("  ok  a different photo written in place during hashing loses the old match")
+
+
+def test_replacement_during_hashing_cannot_inherit_a_group(tmp: Path) -> None:
+    """A syncing folder can swap a file between hashing and analysis.
+    A replacement detected at the recheck must be left out of the group."""
+    a, b, c = (tmp / name for name in ("a.jpg", "b.jpg", "c.jpg"))
+    cv2.imwrite(str(a), textured(120, 160, 80))
+    shutil.copyfile(a, b)
+    shutil.copyfile(a, c)
+    replacement = tmp / "other.jpg.tmp"
+    replacement.write_bytes(a.read_bytes()[:-1] + b"x")
+
+    def on_progress(label, done, total):
+        if label == "Hashing" and done == total:
+            replacement.replace(c)
+
+    stats = {}
+    group, = dc.build_groups(tmp, 10, progress_callback=on_progress, stats=stats)
+    assert group.paths == [a, b] and group.all_identical
+    assert stats == {"images": 3, "unreadable": 1}, stats
+    print("  ok  a replacement during hashing is left out of the original group")
+
+
+def test_failed_digest_is_retried(tmp: Path) -> None:
+    a, b = tmp / "a.jpg", tmp / "b.jpg"
+    cv2.imwrite(str(a), textured(120, 160, 81))
+    shutil.copyfile(a, b)
+    caches = dict(hash_cache={}, analyze_cache={}, progress_callback=lambda *a: None)
+    with patch.object(dc, "_file_digest", return_value=None):
+        group, = dc.build_groups(tmp, 10, **caches)
+        assert not group.all_identical
+    group, = dc.build_groups(tmp, 10, **caches)
+    assert group.all_identical
+    print("  ok  a transient digest failure is retried on rescan")
+
+
 def main() -> None:
     tests = [
         test_a_copy_is_analyzed_once,
@@ -267,6 +413,12 @@ def main() -> None:
         test_a_failed_original_fails_its_copies,
         test_streaming_scan_publishes_every_group,
         test_no_copies_no_digests,
+        test_rescan_reuses_only_unchanged_full_digests,
+        test_in_place_edit_invalidates_digest,
+        test_permission_change_during_hashing_keeps_group,
+        test_pixel_change_during_hashing_invalidates_match,
+        test_replacement_during_hashing_cannot_inherit_a_group,
+        test_failed_digest_is_retried,
     ]
     for test in tests:
         print(f"{test.__name__}:")

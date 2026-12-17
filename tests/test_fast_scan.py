@@ -1,6 +1,6 @@
 """Regression tests for the fast-scanning path in duplicates_core.py:
-reduced-resolution perceptual hashing and the (mtime, size)-keyed hash and
-analyze() caches backing the parallel thread pool. Those caches are in-memory
+reduced-resolution perceptual hashing and the hash and analyze() caches
+keyed by path and file version. Those caches are in-memory
 and caller-owned -- a scan writes nothing to the scanned directory -- so the
 tests here cover both the speedup and that absence of on-disk residue.
 
@@ -361,8 +361,7 @@ def test_analyze_paths_uses_thread_pool_for_larger_batch() -> None:
 
 
 class _FakeStat:
-    """Minimal stand-in for os.stat_result exposing only the two fields
-    analyze_paths actually reads (st_size, st_mtime_ns)."""
+    """Minimal stand-in exposing only the required file version fields."""
     def __init__(self, st_size: int, st_mtime_ns: int) -> None:
         self.st_size = st_size
         self.st_mtime_ns = st_mtime_ns

@@ -169,8 +169,8 @@ class Session:
     # runs outside the lock -- a rescan finishing mid-render must not let stale
     # bytes land in the fresh cache under a key the new groups also use.
     image_cache: dict[tuple[int, int, int, int], bytes] = field(default_factory=dict)
-    # The scan caches, keyed on path + mtime + size (see duplicates_core's
-    # cached_hash/cached_result). Unlike image_cache above, these deliberately
+    # The scan caches use path and file version (see duplicates_core's
+    # _file_version). Unlike image_cache above, these deliberately
     # SURVIVE a rescan and are never reset in on_done -- reusing them is the
     # entire reason the control panel's rescan button is fast on a large
     # library, since a rescan after confirming a few groups re-encounters

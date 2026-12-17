@@ -15,6 +15,8 @@ Optional (for BRISQUE/NIQE/MUSIQ no-reference scores):
 
 import math
 import sys
+from functools import lru_cache
+
 import cv2
 import numpy as np
 from PIL import Image as PILImage
@@ -218,6 +220,26 @@ def _area_weights(ssize, dsize):
 _AREA_ROWS_PER_CALL = 16
 
 
+def _area_bands(h, height):
+    table = _area_weights(h, height)
+    for d in range(0, height, _AREA_ROWS_PER_CALL):
+        band = table[d:d + _AREA_ROWS_PER_CALL]
+        lo = band[0][0]
+        hi = band[-1][0] + len(band[-1][1])
+        weights = np.zeros((len(band), hi - lo), np.float32)
+        for i, (first, row_weights) in enumerate(band):
+            weights[i, first - lo:first - lo + len(row_weights)] = row_weights
+        weights.flags.writeable = False
+        yield d, lo, hi, weights
+
+
+@lru_cache(maxsize=16)
+def _cached_area_bands(h, height):
+    # Same-sized exports share the whole plan. Building thousands of short
+    # rows in Python serializes otherwise parallel analyses on the GIL.
+    return tuple(_area_bands(h, height))
+
+
 def area_downscale(gray, width, height):
     """cv2.resize(gray, (width, height), interpolation=cv2.INTER_AREA) for a
     float32 image, several times faster when it shrinks a big one.
@@ -247,16 +269,12 @@ def area_downscale(gray, width, height):
     h, w = gray.shape
     if gray.dtype != np.float32 or not (h > height and w >= width):
         return cv2.resize(gray, (width, height), interpolation=cv2.INTER_AREA)
-    table = _area_weights(h, height)
+    # Bound retained weights to ~1 MiB per plan. Stream unusually tall
+    # images one band at a time as before.
+    bands = _cached_area_bands(h, height) if h <= 16384 and height <= 2048 else _area_bands(h, height)
     rows = np.empty((height, w), np.float32)
-    for d in range(0, height, _AREA_ROWS_PER_CALL):
-        band = table[d:d + _AREA_ROWS_PER_CALL]
-        lo = band[0][0]
-        hi = band[-1][0] + len(band[-1][1])
-        weights = np.zeros((len(band), hi - lo), np.float32)
-        for i, (first, row_weights) in enumerate(band):
-            weights[i, first - lo:first - lo + len(row_weights)] = row_weights
-        np.dot(weights, gray[lo:hi], out=rows[d:d + len(band)])
+    for d, lo, hi, weights in bands:
+        np.dot(weights, gray[lo:hi], out=rows[d:d + len(weights)])
     return cv2.resize(rows, (width, height), interpolation=cv2.INTER_AREA)
 
 
@@ -297,6 +315,26 @@ def _half_power_spectrum(gray):
     return power
 
 
+@lru_cache(maxsize=2)
+def _positive_radii(side):
+    # Every spectrum uses the same quadrant, just cropped to its size.
+    # np.intp is bincount's native index type, avoiding another full copy.
+    d2 = np.arange(side + 1) ** 2
+    radii = np.sqrt(d2[:, None] + d2[None, :]).astype(np.intp)
+    radii.flags.writeable = False
+    return radii
+
+
+def _ring_indices(h, w):
+    # Round up to a power of two so even unrelated image sizes share the
+    # lookup. With the 2048 px cap the two largest tables total ~10 MiB.
+    side = 1 << (max(h, w) // 2 - 1).bit_length()
+    # In unshifted FFT order row i is frequency i or i - h, whichever
+    # is nearer zero. Gather those rows in the original summation order.
+    rows = np.arange(h)
+    return _positive_radii(side)[np.minimum(rows, h - rows), :w // 2 + 1]
+
+
 def effective_resolution(gray):
     """
     Estimate the true information cutoff frequency via the radially
@@ -327,13 +365,7 @@ def effective_resolution(gray):
     power = _half_power_spectrum(gray)
 
     cy, cx = h // 2, w // 2
-    # Each coefficient's distance from zero frequency, as two broadcast 1-D
-    # squared-offset arrays rather than full index grids. Unshifted FFT
-    # order: row i is frequency i or i - h, whichever is nearer zero.
-    rows = np.arange(h)
-    dy2 = np.minimum(rows, h - rows) ** 2
-    dx2 = np.arange(w // 2 + 1) ** 2
-    r = np.sqrt(dx2[None, :] + dy2[:, None]).astype(np.int32)
+    r = _ring_indices(h, w)
     max_r = min(cx, cy)
 
     radial_power = np.bincount(r.ravel(), power.ravel())[:max_r]

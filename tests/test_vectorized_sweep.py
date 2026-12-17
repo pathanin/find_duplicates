@@ -56,7 +56,7 @@ def sweep_clusters(hash_list, threshold):
     finally:
         dc._stat_paths, dc.cached_hash, dc._hash_one = orig
     idx = {p: i for i, p in enumerate(paths)}
-    return sorted(sorted(idx[p] for p in g) for g in groups)
+    return [[idx[p] for p in g] for g in groups]
 
 
 def flip(v, positions):
@@ -104,13 +104,23 @@ def main():
     assert sweep_clusters(hl, 18) == [[0, 1]]
     print("ok confirm gate follows threshold")
 
-    # 7. randomized cross-check vs brute force, with the block size forced to 3
-    #    so start>0 runs and the `ii + start` offset is exercised.
+    # A shared 64-bit hash alone is insufficient to collapse two rows.
+    # Interleaved copies also have to come back in the original scan order.
+    far = flip(b256, range(200))
+    hl = [(a, b256), (a, far), None, (a, b256), (b, far), (a, far)]
+    assert sweep_clusters(hl, 10) == [[0, 3], [1, 4, 5]]
+    assert sweep_clusters(hl, 11) == [[0, 1, 3, 4, 5]]
+    assert sweep_clusters(hl, -1) == []
+    assert sweep_clusters([None, (0, 0), (2**64 - 1, far)], 64) == [[1, 2]]
+    print("ok active hash keys honor the confirm gate and preserve scan order")
+
+    # Randomized cross-check vs brute force with small tiles, exercising
+    # both row and column offsets and non-square tiles at the right edge.
     orig_budget = dc._SWEEP_XOR_BYTE_BUDGET
     try:
         for trial in range(40):
             n = rnd.randint(20, 60)
-            dc._SWEEP_XOR_BYTE_BUDGET = 8 * n * 3  # -> block == 3
+            dc._SWEEP_XOR_BYTE_BUDGET = 8 * 3 * 3  # -> block == 3
             seeds = [rnd.getrandbits(64) for _ in range(rnd.randint(1, 4))]
             hl = []
             for _ in range(n):
@@ -124,6 +134,19 @@ def main():
     finally:
         dc._SWEEP_XOR_BYTE_BUDGET = orig_budget
     print("ok vectorized sweep matches brute force over 40 random trials (block=3)")
+
+    # Two distinct chains spanning multiple worker rows and a short final
+    # tile. Fillers cannot join either chain through the 256-bit gate.
+    hl = [(rnd.getrandbits(64), flip(b256, range(128))) for _ in range(4101)]
+    for pos, h in zip((0, 1027, 4099), (a, b, c)):
+        hl[pos] = (h, b256)
+    for pos, h in zip((1, 1028, 4100), (a, b, c)):
+        hl[pos] = (h, flip(b256, range(256)))
+    uf = dc._match_hashes(hl, 10)
+    assert uf.find(0) == uf.find(1027) == uf.find(4099)
+    assert uf.find(1) == uf.find(1028) == uf.find(4100)
+    assert uf.find(0) != uf.find(1)
+    print("ok parallel tiles join transitive chains and respect confirmation")
 
 
 if __name__ == "__main__":
