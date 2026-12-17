@@ -198,7 +198,15 @@ def test_two_winners_meeting_are_left_for_review() -> None:
     n = 2 * dc.TRUST_MIN_WINS
     assert dc.trust_plan(groups, ROOT, ("Originals",)) == [(n + 1, [0])]
     assert dc.trust_plan(groups, ROOT, ("Phone",)) == [(n + 2, [0])]
-    print("  ok  a group between two winning folders is left for the reviewer")
+    # A folder that has lost is no rival. Three tiers: Originals/ beats
+    # Exports/ every time, and Exports/ once kept a photo over WhatsApp/.
+    tiers = _won(dc.TRUST_MIN_WINS) + [
+        _group(["Exports/c.jpg", "WhatsApp/c.jpg"], status="confirmed"),
+        _group(["Originals/p.jpg", "Exports/p.jpg"]),
+    ]
+    assert dc.trust_plan(tiers, ROOT, ("Originals",)) == [(dc.TRUST_MIN_WINS + 1, [0])]
+    assert [o["folder"] for o in dc.trust_offers(tiers, ROOT)] == ["Originals"]
+    print("  ok  a group between two unbeaten folders is left for the reviewer, a beaten one is no rival")
 
 
 def test_a_copy_of_what_was_kept_is_no_evidence() -> None:

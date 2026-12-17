@@ -1287,15 +1287,18 @@ def _contested_by_a_winner(
     record: Mapping[Folder, list[int]],
 ) -> bool:
     """Whether a file outside *folder* sits in a folder of its own that has
-    won before -- Originals/ and Phone/ have each beaten Exports/ every
-    time, and here they meet. Nothing the reviewer decided says which of
-    the two wins, so trusting either must leave the group for them."""
+    won and never lost -- Originals/ and Phone/ have each beaten Exports/
+    every time, and here they meet. Nothing the reviewer decided says which
+    of the two wins, so trusting either must leave the group for them. A
+    folder that has lost is no rival: Exports/ keeping its file over
+    WhatsApp/ once doesn't stand against the six times Originals/ beat it."""
     for j, rel in enumerate(rels):
         if j in inside:
             continue
         for k in range(1, len(rel) + 1):
             node = rel[:k]
-            if node != folder[:k] and record.get(node, (0, 0))[0]:
+            wins, losses = record.get(node, (0, 0))
+            if node != folder[:k] and wins and not losses:
                 return True
     return False
 
